@@ -416,4 +416,98 @@ describe("@life-agent/server integration", () => {
     expect(approveJson.action.output).toContain("pi-agent-ok");
     store.close();
   });
+
+  it("tracks commitment carry-over and escalates deferral_count across days", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "life-agent-commit-"));
+    tmpDirs.push(root);
+    fs.mkdirSync(path.join(root, "profile"), { recursive: true });
+    fs.mkdirSync(path.join(root, "okr"), { recursive: true });
+    fs.mkdirSync(path.join(root, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(root, "profile/values.md"), "# Values\n", "utf8");
+    fs.writeFileSync(path.join(root, "okr/current.md"), "## O1：香港调职\n", "utf8");
+
+    let step = 0;
+    const commitProvider: ProviderAdapter = {
+      name: "commit-coach",
+      async complete() {
+        step += 1;
+        if (step === 1) {
+          return {
+            text: "",
+            toolCalls: [
+              {
+                id: "c1",
+                name: "lock_commitment",
+                arguments: { text: "确认赴港工作同意书盖章路径", day: "2026-11-28" },
+              },
+            ],
+            provider: "commit-coach",
+            model: "fast",
+          };
+        }
+        if (step === 2) {
+          return { text: "已锁定承诺。", toolCalls: [], provider: "commit-coach", model: "fast" };
+        }
+        if (step === 3) {
+          return {
+            text: "",
+            toolCalls: [
+              {
+                id: "c2",
+                name: "resolve_commitment",
+                arguments: {
+                  status: "deferred",
+                  note: "HR 还没回复",
+                  tomorrowMainOutput: "确认赴港工作同意书盖章路径",
+                  day: "2026-11-28",
+                },
+              },
+            ],
+            provider: "commit-coach",
+            model: "fast",
+          };
+        }
+        return { text: "已记录延期并顺延至明日。", toolCalls: [], provider: "commit-coach", model: "fast" };
+      },
+    };
+
+    const vault = new VaultDriver(root);
+    const store = new RuntimeStore(path.join(root, ".state"));
+    const { app, runEvolutionTick } = createLifeAgentRuntime({
+      vault,
+      store,
+      provider: commitProvider,
+      enableCalendar: false,
+      enableNotifications: false,
+      gitRepoDirs: [],
+    });
+
+    await app.request("/v1/threads/thread_daily/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "锁定今天主产出", speed: "fast" }),
+    });
+    await app.request("/v1/threads/thread_daily/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "今天延期了", speed: "fast" }),
+    });
+
+    const ledRes = await app.request("/v1/commitments");
+    const ledger = (await ledRes.json()) as { active: { text: string; deferralCount: number }; nextTomorrow: string };
+    expect(ledger.active.text).toBe("确认赴港工作同意书盖章路径");
+    expect(ledger.active.deferralCount).toBe(1);
+    expect(ledger.nextTomorrow).toBe("确认赴港工作同意书盖章路径");
+
+    // Next morning 08:30 tick surfaces 2x deferral escalation automatically
+    const tick = await runEvolutionTick(new Date("2026-11-29T08:30:00"));
+    expect(tick.actions).toContain("morning");
+    const itemsRes = await app.request("/v1/threads/thread_daily/items");
+    const { items } = (await itemsRes.json()) as {
+      items: Array<{ type: string; widget?: string; payload?: { text?: string } }>;
+    };
+    const morning = items.find((i) => i.type === "widget" && i.widget === "morning_card");
+    expect(morning?.payload?.text).toContain("已连续延期 2 次");
+    store.close();
+  });
 });

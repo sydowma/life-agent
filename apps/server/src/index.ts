@@ -51,6 +51,7 @@ const { app, runEvolutionTick, isAuthorizedToken } = createLifeAgentRuntime({
   authToken,
   publicBaseUrl,
   webDistDir,
+  enableNotifications: process.env.LIFE_AGENT_ENABLE_NOTIFICATIONS !== "0",
   gitRepoDirs,
   broadcast,
 });
@@ -86,14 +87,20 @@ server.on("upgrade", (req, socket, head) => {
   });
 });
 
-// 30-minute catch-up heartbeat loop
+// Startup catch-up check (5s after boot) + 15-minute heartbeat loop
+const startupTick = setTimeout(() => {
+  void runEvolutionTick(new Date()).catch((err) => {
+    console.error("[life-agent-server] startup tick error:", err);
+  });
+}, 5000);
 const tickTimer = setInterval(() => {
   void runEvolutionTick(new Date()).catch((err) => {
     console.error("[life-agent-server] tick error:", err);
   });
-}, 30 * 60 * 1000);
+}, 15 * 60 * 1000);
 
 const shutdown = () => {
+  clearTimeout(startupTick);
   clearInterval(tickTimer);
   wss.close();
   store.close();

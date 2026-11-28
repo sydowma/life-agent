@@ -35,6 +35,42 @@ export interface PendingComputerAction {
   output?: string;
 }
 
+export interface CommitmentEntry {
+  text: string;
+  lockedDate: string;
+  status: "locked" | "done" | "deferred" | "killed";
+  deferralCount: number;
+  resolvedDate?: string;
+  note?: string;
+}
+
+export interface CommitmentLedger {
+  active: CommitmentEntry | null;
+  nextTomorrow: string | null;
+  history: CommitmentEntry[];
+}
+
+export function getCommitmentLedger(store: RuntimeStore): CommitmentLedger {
+  return store.getKv<CommitmentLedger>("commitment_ledger", {
+    active: null,
+    nextTomorrow: null,
+    history: [],
+  });
+}
+
+export function commitmentEscalationHint(deferralCount: number): string {
+  if (deferralCount >= 3) {
+    return `🚨 已连续延期 ${deferralCount} 次：强制二选一——今天在日历锁死 15 分钟做完，或明确从 OKR 砍掉/降级（发起 DiffApproval）。`;
+  }
+  if (deferralCount === 2) {
+    return "⚠️ 已连续延期 2 次：必须立刻拆成一个 10 分钟内可执行的最小下一步动作，消除启动摩擦。";
+  }
+  if (deferralCount === 1) {
+    return "↩️ 昨日顺延 1 次：今天优先收口，完成前不开新坑。";
+  }
+  return "✅ 已锁定今日唯一 Main Output。";
+}
+
 const DANGEROUS_COMMAND_PATTERNS: Array<{ re: RegExp; reason: string }> = [
   { re: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+\/(?:\s|$)/i, reason: "Refused destructive root rm command" },
   { re: /\bgit\s+push\b/i, reason: "Refused git push — Mark reviews and pushes manually" },
@@ -457,11 +493,162 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
     },
   };
 
+  const lockCommitment: AgentTool<any, ToolAuditDetails> = {
+    name: "lock_commitment",
+    label: "Lock Daily Commitment",
+    description:
+      "Lock today's single Main Output commitment in the Commitment State Machine (tracks carry-over deferral_count with 2x blocker-split and 3x kill-or-schedule escalation) and mirrors it into today's memory/YYYY-MM-DD.md.",
+    parameters: Type.Object({
+      text: Type.String({ description: "Concrete single Main Output deliverable for today" }),
+      day: Type.Optional(Type.String({ description: "Optional YYYY-MM-DD, defaults to today" })),
+    }),
+    execute: async (_id, params) => {
+      const day = typeof params?.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(params.day) ? params.day : today;
+      const text = String(params?.text ?? "").trim();
+      if (!text) throw new Error("text is required");
+
+      const ledger = getCommitmentLedger(ctx.store);
+      let deferralCount = 0;
+
+      if (ledger.active && ledger.active.status !== "done" && ledger.active.status !== "killed") {
+        const sameDay = ledger.active.lockedDate === day;
+        const normalizedPrev = ledger.active.text.toLowerCase().replace(/\s+/g, "");
+        const normalizedNext = text.toLowerCase().replace(/\s+/g, "");
+        const isCarryOver =
+          !sameDay &&
+          (normalizedPrev === normalizedNext ||
+            normalizedPrev.includes(normalizedNext.slice(0, 8)) ||
+            normalizedNext.includes(normalizedPrev.slice(0, 8)));
+
+        if (sameDay) {
+          deferralCount = ledger.active.deferralCount;
+        } else if (isCarryOver) {
+          deferralCount = ledger.active.deferralCount + 1;
+        } else {
+          ledger.history = [
+            ...ledger.history.slice(-29),
+            { ...ledger.active, status: "deferred", resolvedDate: day },
+          ];
+          deferralCount = 0;
+        }
+      }
+
+      const entry: CommitmentEntry = {
+        text,
+        lockedDate: day,
+        status: "locked",
+        deferralCount,
+      };
+      ledger.active = entry;
+      if (ledger.nextTomorrow && ledger.nextTomorrow.trim() === text) {
+        ledger.nextTomorrow = null;
+      }
+      ctx.store.setKv("commitment_ledger", ledger);
+
+      const state = ctx.vault.parseCheckin(day);
+      state.mainOutputNote = text;
+      const relPath = ctx.vault.writeCheckin(state);
+      ctx.emit(ctx.store.appendEvent({ event: "checkin.updated", checkin: state }));
+
+      const escalation = commitmentEscalationHint(deferralCount);
+      return okResult(
+        { commitment: entry, escalation, path: relPath },
+        `Locked Main Output (${day}, deferrals=${deferralCount}): ${text}`,
+        [{ source: "life-vault", path: relPath, line: 3, snippet: text }],
+      );
+    },
+  };
+
+  const resolveCommitment: AgentTool<any, ToolAuditDetails> = {
+    name: "resolve_commitment",
+    label: "Resolve Daily Commitment",
+    description:
+      "Close today's locked Main Output commitment as done, deferred (increments deferral_count for tomorrow's 08:00 escalation), or killed, and optionally set tomorrowMainOutput for automatic 08:00 carry-over.",
+    parameters: Type.Object({
+      status: Type.String({ description: "done | deferred | killed" }),
+      note: Type.Optional(Type.String({ description: "Concrete outcome or blocker note" })),
+      tomorrowMainOutput: Type.Optional(Type.String({ description: "Tomorrow's single Main Output for 08:00 carry-over" })),
+      day: Type.Optional(Type.String({ description: "Optional YYYY-MM-DD, defaults to today" })),
+    }),
+    execute: async (_id, params) => {
+      const day = typeof params?.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(params.day) ? params.day : today;
+      const rawStatus = String(params?.status ?? "").trim().toLowerCase();
+      const status = (["done", "deferred", "killed"].includes(rawStatus) ? rawStatus : "deferred") as
+        | "done"
+        | "deferred"
+        | "killed";
+      const note = typeof params?.note === "string" ? params.note.trim() : "";
+      const tomorrowMain = typeof params?.tomorrowMainOutput === "string" ? params.tomorrowMainOutput.trim() : "";
+
+      const ledger = getCommitmentLedger(ctx.store);
+      const current = ledger.active;
+      let resolved: CommitmentEntry | null = null;
+
+      if (current) {
+        const nextDeferral = status === "deferred" ? current.deferralCount + 1 : current.deferralCount;
+        resolved = {
+          ...current,
+          status,
+          deferralCount: nextDeferral,
+          resolvedDate: day,
+          note: note || current.note,
+        };
+        ledger.history = [...ledger.history.slice(-29), resolved];
+        if (status === "deferred") {
+          ledger.active = {
+            text: tomorrowMain || current.text,
+            lockedDate: current.lockedDate,
+            status: "deferred",
+            deferralCount: nextDeferral,
+            note,
+          };
+        } else {
+          ledger.active = null;
+        }
+      }
+
+      if (tomorrowMain) {
+        ledger.nextTomorrow = tomorrowMain;
+      }
+      ctx.store.setKv("commitment_ledger", ledger);
+
+      const state = ctx.vault.parseCheckin(day);
+      if (status === "done") {
+        state.mainOutputDone = true;
+        if (note) state.mainOutputNote = current ? `${current.text}（${note}）` : note;
+      } else if (status === "deferred") {
+        state.mainOutputDone = false;
+      }
+      const relPath = ctx.vault.writeCheckin(state);
+      if (note || tomorrowMain) {
+        const summaryLine = [
+          `Commitment=${status}`,
+          note ? `结果/阻塞：${note}` : "",
+          tomorrowMain ? `明天 Main Output：${tomorrowMain}` : "",
+        ]
+          .filter(Boolean)
+          .join("｜");
+        ctx.vault.appendBulletToSection(relPath, "## 晚间复盘", summaryLine);
+      }
+      ctx.emit(ctx.store.appendEvent({ event: "checkin.updated", checkin: state }));
+
+      const escalation =
+        status === "deferred" && resolved ? commitmentEscalationHint(resolved.deferralCount) : undefined;
+      return okResult(
+        { resolved, nextTomorrow: ledger.nextTomorrow, escalation, path: relPath },
+        `Commitment ${status}${resolved ? ` (deferrals=${resolved.deferralCount})` : ""}${tomorrowMain ? ` · tomorrow: ${tomorrowMain}` : ""}`,
+        [{ source: "life-vault", path: relPath, line: 3, snippet: `Commitment ${status}` }],
+      );
+    },
+  };
+
   return [
     getMirrorSnapshot,
     searchVault,
     readVaultFile,
     recordCheckin,
+    lockCommitment,
+    resolveCommitment,
     createDecision,
     proposeIdentityUpgrade,
     getMacContext,

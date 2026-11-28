@@ -32,8 +32,10 @@ import { z } from "zod";
 import { resolvePiBackendConfig, runPiAgentTurn } from "./pi-runtime.js";
 import {
   checkToolCallSafety,
+  commitmentEscalationHint,
   createLifeAgentTools,
   executeApprovedComputerAction,
+  getCommitmentLedger,
   type PendingComputerAction,
   type ToolAuditDetails,
 } from "./tools.js";
@@ -46,6 +48,7 @@ export interface ServerDeps {
   publicBaseUrl?: string | null;
   webDistDir?: string | null;
   enableCalendar?: boolean;
+  enableNotifications?: boolean;
   gitRepoDirs?: string[];
   broadcast?: (event: ServerEvent) => void;
 }
@@ -128,26 +131,62 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     return buildMirrorDashboard(vault, day, sensors, pendingApprovals);
   };
 
+  const notifyMac = (title: string, message: string) => {
+    if (!deps.enableNotifications || process.platform !== "darwin") return;
+    try {
+      const safeTitle = title.replace(/["\\]/g, " ");
+      const safeMsg = message.replace(/["\\]/g, " ").slice(0, 180);
+      execFileSync("osascript", ["-e", `display notification "${safeMsg}" with title "${safeTitle}"`], {
+        timeout: 3000,
+        stdio: "ignore",
+      });
+    } catch {
+      // ignore notification failures when running headless
+    }
+  };
+
+  const englishRuleForDay = (dayIso: string): string => {
+    const wd = new Date(`${dayIso}T12:00:00Z`).getUTCDay();
+    if (wd === 2 || wd === 4) return "Cambly 口语课（低能量可切 10 分钟 MVH 音频）";
+    if (wd === 0 || wd === 6) return "周末弹性：10 分钟 MVH 音频或复盘本周卡壳句";
+    return "工作向精听 + 复盘时间块（低能量可切 10 分钟 MVH）";
+  };
+
   const runEvolutionTick = async (now = new Date()) => {
     const today = formatDateISO(now);
     const weekId = isoWeekId(today);
     const hour = now.getHours();
     const minute = now.getMinutes();
     const wm = store.getKv<SchedulerWatermarks>("scheduler_watermarks", {});
+    const ledger = getCommitmentLedger(store);
     const actions: string[] = [];
 
     const morningDue = hour > 8 || (hour === 8 && minute >= 0);
     if (morningDue && hour < 16 && wm.lastMorningDate !== today) {
       vault.ensureDailyFile(today);
       const dashboard = getDashboard(today);
-      const card = formatMorningCard(dashboard);
+      const lines = [formatMorningCard(dashboard), `🎧 今日英语：${englishRuleForDay(today)}`];
+
+      if (ledger.active && ledger.active.status !== "done" && ledger.active.status !== "killed") {
+        const carryDeferrals =
+          ledger.active.lockedDate < today ? ledger.active.deferralCount + 1 : ledger.active.deferralCount;
+        lines.push(`📌 昨日未闭环承诺：${ledger.active.text}`);
+        lines.push(commitmentEscalationHint(carryDeferrals));
+      } else if (ledger.nextTomorrow) {
+        lines.push(`📌 昨晚预设今日 Main Output：${ledger.nextTomorrow}（回复“确认”即锁定）`);
+      } else {
+        lines.push("📌 回复今天唯一必须交付的 Main Output，我将帮你锁定并追踪。");
+      }
+
+      const card = lines.join("\n");
       const { event } = store.appendTurnItem({
         threadId: "thread_daily",
         type: "widget",
         widget: "morning_card",
-        payload: { date: today, text: card, okrs: dashboard.okrs, habits: dashboard.habits },
+        payload: { date: today, text: card, okrs: dashboard.okrs, habits: dashboard.habits, commitment: ledger.active },
       });
       emit(event);
+      notifyMac("Life Agent · 08:00 晨间聚焦", ledger.active?.text || ledger.nextTomorrow || "锁定今日唯一 Main Output");
       wm.lastMorningDate = today;
       actions.push("morning");
     }
@@ -155,14 +194,30 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     const eveningDue = hour > 21 || (hour === 21 && minute >= 30);
     if (eveningDue && wm.lastEveningDate !== today) {
       vault.ensureDailyFile(today);
+      const dashboard = getDashboard(today);
       const checkin = vault.parseCheckin(today);
+      const totalCommits = dashboard.sensors.gitActivity7d.reduce((acc, g) => acc + g.commits, 0);
+      const topRepos = dashboard.sensors.gitActivity7d
+        .slice(0, 3)
+        .map((g) => `${g.repo}:${g.commits}`)
+        .join(" / ");
+      const lockedText = ledger.active?.text || checkin.mainOutputNote || "（早间未锁定）";
+      const eveningLines = [
+        `🌙 ${today} ${dashboard.weekday} · 21:30 事实核对晚间打卡`,
+        `- 早间锁定 Main Output：**${lockedText}**${ledger.active && ledger.active.deferralCount > 0 ? `（已顺延 ${ledger.active.deferralCount} 次）` : ""}`,
+        `- 近 7 天真实 Git 轨迹：${totalCommits} 次提交（${topRepos || "无"}）`,
+        "",
+        "直接用 1 句话回复即可自动入库 `memory/" + today + ".md`：",
+        "> `Main Output` 完成/延期（结果） · `英语` 精听/Cambly/MVH/跳过 · `漂移` · `评级` A/B/C · `明天唯一 Main Output`",
+      ];
       const { event } = store.appendTurnItem({
         threadId: "thread_daily",
         type: "widget",
         widget: "checkin_card",
-        payload: { date: today, checkin },
+        payload: { date: today, text: eveningLines.join("\n"), checkin, commitment: ledger.active },
       });
       emit(event);
+      notifyMac("Life Agent · 21:30 晚间打卡", `核对今日 Main Output：${lockedText}`);
       wm.lastEveningDate = today;
       actions.push("evening");
     }
@@ -190,12 +245,20 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
         payload: { weekId, path: relPath, summary: reportMd },
       });
       emit(event);
+      notifyMac("Life Agent · 周日 OS 复盘", `本周 Main ${dashboard.habits.mainOutputDoneDays}/7，打开输入 /weekly 生成深度升级提案`);
       wm.lastWeeklyId = weekId;
       actions.push("weekly");
     }
 
     if (hour >= 12 && wm.lastAnomalyDate !== today) {
       const anomalies = detectAnomalies(vault, today, getSensors(), eveningDue);
+      if (ledger.active && ledger.active.status !== "done" && ledger.active.deferralCount >= 2) {
+        anomalies.unshift({
+          kind: "open_commitment",
+          severity: "high",
+          message: `承诺连续延期 ${ledger.active.deferralCount} 次：「${ledger.active.text}」——${commitmentEscalationHint(ledger.active.deferralCount)}`,
+        });
+      }
       if (anomalies.length > 0) {
         const { event } = store.appendTurnItem({
           threadId: "thread_mirror",
@@ -204,6 +267,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
           text: `🚨 镜像异常提醒（${today}）\n${anomalies.map((a) => `- ${a.message}`).join("\n")}`,
         });
         emit(event);
+        notifyMac("Life Agent · 镜像纠偏提醒", anomalies[0].message);
         actions.push("anomaly");
       }
       wm.lastAnomalyDate = today;
@@ -265,18 +329,24 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     const today = formatDateISO(new Date());
     const tier1 = vault.loadTier1Context(5000);
     const dashboard = getDashboard(today);
+    const ledger = getCommitmentLedger(store);
     const expanded = expandLoopSlashCommand(input.text, today, dashboard);
     const effectiveSpeed = expanded.forcedSpeed ?? input.speed;
+    const commitmentSummary = ledger.active
+      ? `${ledger.active.text} (status=${ledger.active.status}, locked=${ledger.active.lockedDate}, deferrals=${ledger.active.deferralCount})`
+      : "none";
     const systemPrompt = [
       "You are Mark's Self-Evolution Personal Agent (Direct, Sharp Socratic Coach) powered by pi-agent-core.",
       "Your brain is backed by an open-source, Git-versioned Markdown vault you can read, search, and safely propose diffs against.",
       "Your purpose is NOT to flatter — your purpose is to sharpen judgment, expose stated-vs-revealed gaps, remove friction via safe macOS computer control, and compound Mark's Personal OS.",
       "Reply concisely in Simplified Chinese Markdown unless the user explicitly asks for English.",
       "Use your tools actively:",
-      "- Vault & Mirror: `get_mirror_snapshot`, `search_vault`, `read_vault_file`, `record_checkin`, `create_decision`, `propose_identity_upgrade` (for protected `profile/*` or `okr/current.md`).",
+      "- Vault & Mirror: `get_mirror_snapshot`, `search_vault`, `read_vault_file`, `record_checkin`, `lock_commitment` (lock today's single Main Output), `resolve_commitment` (mark done/deferred/killed + set tomorrowMainOutput), `create_decision`, `propose_identity_upgrade` (for protected `profile/*` or `okr/current.md`).",
       "- Computer Control (macOS): Tier A `get_mac_context`; Tier B `open_local_target`, `copy_to_clipboard`, `send_mac_notification`; Tier C `propose_computer_action` (shell/AppleScript — always emits an inline 1-click Approval Card, never runs silently).",
       "Never fabricate streaks, counts, file edits, or command outputs — execute or propose the tool first, then answer concisely with evidence.",
       `Today: ${today} (${dashboard.weekday})`,
+      `Active Commitment: ${commitmentSummary}`,
+      `Planned Tomorrow Main Output: ${ledger.nextTomorrow || "none"}`,
       `Habits(7d): MainOutput=${dashboard.habits.mainOutputDoneDays}/7 (streak ${dashboard.habits.mainOutputStreak}), English=${dashboard.habits.englishDoneDays}/7 (streak ${dashboard.habits.englishStreak})`,
       `Due Decisions: ${dashboard.dueDecisions.map((d) => d.title).join(", ") || "none"}`,
       `Git Activity(7d): ${dashboard.sensors.gitActivity7d.map((g) => `${g.repo}:${g.commits}`).join(", ") || "none"}`,
@@ -406,6 +476,8 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     const day = c.req.query("date") || formatDateISO(new Date());
     return c.json(getDashboard(day));
   });
+
+  app.get("/v1/commitments", (c) => c.json(getCommitmentLedger(store)));
 
   app.get("/v1/threads", (c) => c.json({ threads: store.listThreads() }));
 
