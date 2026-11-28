@@ -27,6 +27,50 @@ function formatShortTime(iso: string): string {
   return d.toLocaleDateString(undefined, { month: "2-digit", day: "2-digit" });
 }
 
+function transformWikiLinks(md: string): string {
+  return md.replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|([^\]]+))?\]\]/g, (_m, target: string, alias?: string) => {
+    const clean = target.trim();
+    const label = (alias ?? clean).trim();
+    return `[${label}](vault://${encodeURIComponent(clean)})`;
+  });
+}
+
+function VaultMarkdown({ text, onOpenFile }: { text: string; onOpenFile: (relPath: string) => void }) {
+  return (
+    <Markdown
+      remarkPlugins={[remarkGfm]}
+      components={{
+        a: ({ href, children, ...props }) => {
+          const target = href ?? "";
+          const isVaultLink = target.startsWith("vault://") || (!/^[a-z]+:/i.test(target) && target.endsWith(".md"));
+          if (isVaultLink) {
+            return (
+              <a
+                {...props}
+                href={target}
+                onClick={(e) => {
+                  e.preventDefault();
+                  const raw = target.startsWith("vault://") ? decodeURIComponent(target.slice(8)) : target;
+                  onOpenFile(raw);
+                }}
+              >
+                {children}
+              </a>
+            );
+          }
+          return (
+            <a {...props} href={href} target="_blank" rel="noreferrer">
+              {children}
+            </a>
+          );
+        },
+      }}
+    >
+      {transformWikiLinks(text)}
+    </Markdown>
+  );
+}
+
 function DiffBlock({ diff }: { diff: string }) {
   return (
     <div className="diff-box">
@@ -139,11 +183,65 @@ export function App() {
   const [sending, setSending] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
 
-  // Session management state
+  // Session & theme state
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    const saved = window.localStorage.getItem("life-agent-theme");
+    if (saved === "light" || saved === "dark") return saved;
+    return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  });
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState<string>("");
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [pairing, setPairing] = useState<{ code: string; serverUrl: string; expiresAt: string } | null>(null);
+
+  // Slide-over Vault / Obsidian Knowledge Viewer state
+  const [vaultOpen, setVaultOpen] = useState<boolean>(false);
+  const [vaultName, setVaultName] = useState<string>("Vault");
+  const [vaultFiles, setVaultFiles] = useState<Array<{ path: string; source: string; size: number }>>([]);
+  const [vaultQuery, setVaultQuery] = useState<string>("");
+  const [activeVaultFile, setActiveVaultFile] = useState<{ path: string; content: string } | null>(null);
+  const [vaultLoading, setVaultLoading] = useState<boolean>(false);
+
+  const loadVaultFiles = async () => {
+    const res = await api.vaultFiles();
+    setVaultFiles(res.files);
+    return res.files;
+  };
+
+  const openVaultFile = async (rawTarget: string) => {
+    setVaultOpen(true);
+    setVaultLoading(true);
+    try {
+      const files = vaultFiles.length > 0 ? vaultFiles : await loadVaultFiles();
+      const cleaned = rawTarget.replace(/^\/+/, "");
+      const exact =
+        files.find((f) => f.path === cleaned || f.path === `${cleaned}.md`) ??
+        files.find((f) => f.path.endsWith(`/${cleaned}`) || f.path.endsWith(`/${cleaned}.md`));
+      const targetPath = exact?.path ?? (cleaned.endsWith(".md") ? cleaned : `${cleaned}.md`);
+      const doc = await api.vaultFile(targetPath);
+      setActiveVaultFile(doc);
+    } catch (err) {
+      setActiveVaultFile({
+        path: rawTarget,
+        content: `无法读取文件：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setVaultLoading(false);
+    }
+  };
+
+  const toggleVaultDrawer = () => {
+    const next = !vaultOpen;
+    setVaultOpen(next);
+    if (next && vaultFiles.length === 0) {
+      void loadVaultFiles();
+    }
+  };
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    window.localStorage.setItem("life-agent-theme", theme);
+  }, [theme]);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -157,6 +255,7 @@ export function App() {
   const loadThreads = async (preferredId?: string) => {
     const [h, t] = await Promise.all([api.health(), api.threads()]);
     setProvider(h.provider);
+    if (h.vaultName) setVaultName(h.vaultName);
     setThreads(t.threads);
     const nextId = preferredId ?? (t.threads.some((x) => x.id === activeId) ? activeId : t.threads[0]?.id ?? "");
     if (nextId && nextId !== activeId) setActiveId(nextId);
@@ -355,7 +454,10 @@ export function App() {
 
       <aside className={`sidebar ${drawerOpen ? "open" : ""}`}>
         <div className="sidebar-top">
-          <span className="brand">Life Agent</span>
+          <span className="brand">
+            <span className="brand-mark" />
+            Life Agent
+          </span>
           <button className="new-btn" onClick={() => void handleNewSession()}>
             + New
           </button>
@@ -420,20 +522,29 @@ export function App() {
         </div>
 
         <div className="sidebar-footer">
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <span className="footer-status" title={provider || "connecting..."}>
             <span className="status-dot" />
             {provider || "connecting..."}
           </span>
-          <button
-            className="icon-btn"
-            title="Pair Mobile"
-            onClick={() => {
-              if (pairing) setPairing(null);
-              else void api.createPairing().then(setPairing);
-            }}
-          >
-            Pair
-          </button>
+          <div className="footer-actions">
+            <button
+              className="icon-btn"
+              title={theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode"}
+              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+            >
+              {theme === "dark" ? "☀" : "☾"}
+            </button>
+            <button
+              className="icon-btn"
+              title="Pair Mobile"
+              onClick={() => {
+                if (pairing) setPairing(null);
+                else void api.createPairing().then(setPairing);
+              }}
+            >
+              Pair
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -458,7 +569,17 @@ export function App() {
             </button>
             <span className="chat-title">{activeThread?.title || "Life Agent"}</span>
           </div>
-          <span className="chat-meta">{speed === "deep" ? "deep" : "fast"}</span>
+          <div className="chat-header-right">
+            <span className="chat-meta">{speed === "deep" ? "deep" : "fast"}</span>
+            <button
+              type="button"
+              className={`header-btn ${vaultOpen ? "active" : ""}`}
+              title="Browse Git/Obsidian Markdown Vault"
+              onClick={toggleVaultDrawer}
+            >
+              Vault
+            </button>
+          </div>
         </header>
 
         <div className="messages-scroll">
@@ -484,7 +605,7 @@ export function App() {
                     <div className={`bubble ${item.role}`}>
                       {item.role === "assistant" ? (
                         <div className="md">
-                          <Markdown remarkPlugins={[remarkGfm]}>{item.text}</Markdown>
+                          <VaultMarkdown text={item.text} onOpenFile={(p) => void openVaultFile(p)} />
                         </div>
                       ) : (
                         item.text
@@ -498,7 +619,21 @@ export function App() {
                   <div key={item.id} className="tool-pill">
                     ⚡ <strong>{item.tool}</strong> — {item.summary}
                     {item.citations.length > 0 && (
-                      <span> · {item.citations.map((c) => `${c.path}:${c.line}`).join(", ")}</span>
+                      <span>
+                        {" · "}
+                        {item.citations.map((c, idx) => (
+                          <React.Fragment key={`${c.path}-${idx}`}>
+                            {idx > 0 ? ", " : ""}
+                            <button
+                              type="button"
+                              className="cite-link"
+                              onClick={() => void openVaultFile(c.path)}
+                            >
+                              {c.path}:{c.line}
+                            </button>
+                          </React.Fragment>
+                        ))}
+                      </span>
                     )}
                   </div>
                 );
@@ -557,7 +692,7 @@ export function App() {
               <div className="msg-row assistant">
                 <div className="bubble assistant streaming">
                   <div className="md">
-                    <Markdown remarkPlugins={[remarkGfm]}>{streamDelta}</Markdown>
+                    <VaultMarkdown text={streamDelta} onOpenFile={(p) => void openVaultFile(p)} />
                     <span className="stream-cursor" aria-hidden="true" />
                   </div>
                 </div>
@@ -618,6 +753,116 @@ export function App() {
           </div>
         </div>
       </section>
+
+      {vaultOpen && (
+        <aside className="vault-drawer">
+          <div className="vault-head">
+            <span className="vault-head-title">
+              {activeVaultFile ? activeVaultFile.path : `Vault · ${vaultName}`}
+            </span>
+            <div className="vault-head-actions">
+              {activeVaultFile && (
+                <>
+                  <button
+                    type="button"
+                    className="header-btn"
+                    onClick={() => setActiveVaultFile(null)}
+                  >
+                    ← Files
+                  </button>
+                  <button
+                    type="button"
+                    className="header-btn"
+                    title="Open this note directly in Obsidian"
+                    onClick={() => void api.openInObsidian(activeVaultFile.path)}
+                  >
+                    Obsidian ↗
+                  </button>
+                  <button
+                    type="button"
+                    className="header-btn"
+                    onClick={() => {
+                      setInput(`请结合 \`${activeVaultFile.path}\` 帮我分析：`);
+                      setVaultOpen(false);
+                      setTimeout(() => inputRef.current?.focus(), 30);
+                    }}
+                  >
+                    Ask
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="icon-btn"
+                title="Close Vault Viewer"
+                onClick={() => setVaultOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+
+          {!activeVaultFile ? (
+            <>
+              <div className="vault-search-wrap">
+                <input
+                  className="vault-search"
+                  placeholder="搜索 Markdown 知识库文件..."
+                  value={vaultQuery}
+                  onChange={(e) => setVaultQuery(e.target.value)}
+                />
+              </div>
+              <div className="vault-body">
+                {(() => {
+                  const q = vaultQuery.trim().toLowerCase();
+                  const filtered = vaultFiles.filter((f) => !q || f.path.toLowerCase().includes(q));
+                  const grouped = new Map<string, typeof filtered>();
+                  for (const f of filtered) {
+                    const dir = f.path.includes("/") ? f.path.split("/")[0] : "root";
+                    const list = grouped.get(dir) ?? [];
+                    list.push(f);
+                    grouped.set(dir, list);
+                  }
+                  if (filtered.length === 0) {
+                    return <div style={{ color: "var(--muted)", fontSize: 13 }}>未找到匹配文件</div>;
+                  }
+                  return Array.from(grouped.entries()).map(([dir, list]) => (
+                    <div key={dir} className="vault-group">
+                      <div className="vault-group-label">{dir}</div>
+                      {list.map((f) => (
+                        <button
+                          key={f.path}
+                          type="button"
+                          className="vault-file-row"
+                          onClick={() => void openVaultFile(f.path)}
+                        >
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {f.path.includes("/") ? f.path.slice(dir.length + 1) : f.path}
+                          </span>
+                          <span className="vault-file-size">{Math.max(1, Math.round(f.size / 1024))} KB</span>
+                        </button>
+                      ))}
+                    </div>
+                  ));
+                })()}
+              </div>
+            </>
+          ) : (
+            <div className="vault-body">
+              {vaultLoading ? (
+                <div className="status-pill">
+                  <span className="pulse-dot" />
+                  读取中…
+                </div>
+              ) : (
+                <div className="md">
+                  <VaultMarkdown text={activeVaultFile.content} onOpenFile={(p) => void openVaultFile(p)} />
+                </div>
+              )}
+            </div>
+          )}
+        </aside>
+      )}
     </div>
   );
 }

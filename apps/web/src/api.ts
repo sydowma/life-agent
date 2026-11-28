@@ -23,7 +23,15 @@ export interface StreamMessageHandlers {
 }
 
 export const api = {
-  health: () => req<{ ok: boolean; provider: string; vaultPath: string }>("/v1/health"),
+  health: () => req<{ ok: boolean; provider: string; vaultPath: string; vaultName?: string }>("/v1/health"),
+  vaultFiles: () => req<{ files: Array<{ path: string; source: string; size: number }> }>("/v1/vault/files"),
+  vaultFile: (relPath: string) =>
+    req<{ path: string; content: string }>(`/v1/vault/file?path=${encodeURIComponent(relPath)}`),
+  openInObsidian: (relPath: string) =>
+    req<{ ok: boolean; path: string; uri: string }>("/v1/vault/open-obsidian", {
+      method: "POST",
+      body: JSON.stringify({ path: relPath }),
+    }),
   threads: () => req<{ threads: Thread[] }>("/v1/threads"),
   createThread: (title: string) =>
     req<{ thread: Thread }>("/v1/threads", {

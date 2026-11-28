@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -389,6 +390,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       version: "0.1.0",
       engine: "pi-agent-core",
       vaultPath: vault.root,
+      vaultName: path.basename(vault.root),
       provider: customProvider
         ? `pi-agent (${customProvider.name})`
         : piBackend.useNativePi
@@ -682,6 +684,20 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     try {
       const content = vault.readFileSafe(relPath);
       return c.json({ path: relPath, content });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 403);
+    }
+  });
+
+  app.post("/v1/vault/open-obsidian", async (c) => {
+    const body = z.object({ path: z.string().min(1) }).parse(await c.req.json());
+    try {
+      const { abs, rel } = vault.assertReadable(body.path);
+      const uri = `obsidian://open?path=${encodeURIComponent(abs)}`;
+      if (process.platform === "darwin") {
+        execFileSync("open", [uri], { timeout: 5000, stdio: "ignore" });
+      }
+      return c.json({ ok: true, path: rel, uri });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 403);
     }

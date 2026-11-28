@@ -70,7 +70,7 @@ function createMainWindow(): void {
     height: 780,
     minWidth: 760,
     minHeight: 540,
-    backgroundColor: "#0b0d12",
+    backgroundColor: "#212121",
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
     webPreferences: {
       preload: path.resolve(__dirname, "preload.js"),
