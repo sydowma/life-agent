@@ -79,6 +79,15 @@ function whichBinary(name: string): string | null {
   }
 }
 
+function isLoopbackUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+  } catch {
+    return false;
+  }
+}
+
 export function extractInlineToolCalls(raw: string): { cleanText: string; toolCalls: ToolCall[] } {
   const toolCalls: ToolCall[] = [];
   let idx = 0;
@@ -105,49 +114,100 @@ export function extractInlineToolCalls(raw: string): { cleanText: string; toolCa
 
 export class TwoSpeedProviderRouter implements ProviderAdapter {
   public readonly name = "two-speed-router";
+  private readonly forcedProvider: string | null;
+
   private readonly openaiKey: string | null;
   private readonly openaiBaseUrl: string;
   private readonly openaiFastModel: string;
   private readonly openaiDeepModel: string;
+  private readonly hasOpenAiEndpoint: boolean;
+
+  private readonly geminiKey: string | null;
+  private readonly geminiBaseUrl: string;
+  private readonly geminiFastModel: string;
+  private readonly geminiDeepModel: string;
+  private readonly hasGeminiEndpoint: boolean;
+
   private readonly anthropicKey: string | null;
   private readonly anthropicFastModel: string;
   private readonly anthropicDeepModel: string;
+
+  private readonly geminiBin: string | null;
   private readonly claudeBin: string | null;
 
   constructor() {
+    this.forcedProvider = process.env.LIFE_AGENT_PROVIDER?.trim().toLowerCase() || null;
+
+    const explicitOpenAiBase = process.env.LIFE_AGENT_OPENAI_BASE_URL?.trim() || "";
     this.openaiKey = resolveSecret("LIFE_AGENT_OPENAI_API_KEY", "life-agent-openai-key");
-    this.openaiBaseUrl = (process.env.LIFE_AGENT_OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
-    this.openaiFastModel = process.env.LIFE_AGENT_FAST_MODEL || "gpt-4o-mini";
-    this.openaiDeepModel = process.env.LIFE_AGENT_DEEP_MODEL || "gpt-4o";
+    this.openaiBaseUrl = (explicitOpenAiBase || "https://api.openai.com/v1").replace(/\/$/, "");
+    this.openaiFastModel = process.env.LIFE_AGENT_FAST_MODEL || "gemini-2.5-flash";
+    this.openaiDeepModel = process.env.LIFE_AGENT_DEEP_MODEL || "gemini-2.5-pro";
+    // Allow local OpenAI-compatible proxies (e.g. Antigravity Tool / Ollama) even without an explicit API key
+    this.hasOpenAiEndpoint = Boolean(this.openaiKey || (explicitOpenAiBase && isLoopbackUrl(explicitOpenAiBase)));
+
+    const explicitGeminiBase = process.env.LIFE_AGENT_GEMINI_BASE_URL?.trim() || "";
+    this.geminiKey = resolveSecret("LIFE_AGENT_GEMINI_API_KEY", "life-agent-gemini-key") || process.env.GEMINI_API_KEY?.trim() || null;
+    this.geminiBaseUrl = (explicitGeminiBase || "https://generativelanguage.googleapis.com/v1beta").replace(/\/$/, "");
+    this.geminiFastModel = process.env.LIFE_AGENT_GEMINI_FAST_MODEL || "gemini-2.5-flash";
+    this.geminiDeepModel = process.env.LIFE_AGENT_GEMINI_DEEP_MODEL || "gemini-2.5-pro";
+    this.hasGeminiEndpoint = Boolean(this.geminiKey || (explicitGeminiBase && isLoopbackUrl(explicitGeminiBase)));
 
     this.anthropicKey = resolveSecret("LIFE_AGENT_ANTHROPIC_API_KEY", "life-agent-anthropic-key");
     this.anthropicFastModel = process.env.LIFE_AGENT_ANTHROPIC_FAST_MODEL || "claude-3-5-haiku-latest";
     this.anthropicDeepModel = process.env.LIFE_AGENT_ANTHROPIC_DEEP_MODEL || "claude-sonnet-4-5";
 
+    this.geminiBin = whichBinary("gemini");
     this.claudeBin = whichBinary("claude");
   }
 
+  private resolveBackend(): "openai" | "gemini" | "anthropic" | "gemini-cli" | "claude-cli" | "offline" {
+    if (this.forcedProvider === "openai" && this.hasOpenAiEndpoint) return "openai";
+    if (this.forcedProvider === "gemini" && this.hasGeminiEndpoint) return "gemini";
+    if (this.forcedProvider === "anthropic" && this.anthropicKey) return "anthropic";
+    if (this.forcedProvider === "gemini-cli" && this.geminiBin) return "gemini-cli";
+    if (this.forcedProvider === "claude-cli" && this.claudeBin) return "claude-cli";
+
+    if (this.hasOpenAiEndpoint) return "openai";
+    if (this.hasGeminiEndpoint) return "gemini";
+    if (this.anthropicKey) return "anthropic";
+    if (this.geminiBin) return "gemini-cli";
+    if (this.claudeBin) return "claude-cli";
+    return "offline";
+  }
+
   public activeBackendSummary(): string {
-    if (this.openaiKey) return `openai-compat (${this.openaiFastModel} / ${this.openaiDeepModel})`;
-    if (this.anthropicKey) return `anthropic (${this.anthropicFastModel} / ${this.anthropicDeepModel})`;
-    if (this.claudeBin) return "claude-cli (local)";
+    const backend = this.resolveBackend();
+    if (backend === "openai") return `openai-compat (${this.openaiFastModel} / ${this.openaiDeepModel})`;
+    if (backend === "gemini") return `gemini-api (${this.geminiFastModel} / ${this.geminiDeepModel})`;
+    if (backend === "anthropic") return `anthropic (${this.anthropicFastModel} / ${this.anthropicDeepModel})`;
+    if (backend === "gemini-cli") return "gemini-cli (local)";
+    if (backend === "claude-cli") return "claude-cli (local)";
     return "offline-deterministic";
   }
 
   public async complete(req: CompletionRequest): Promise<CompletionResult> {
-    if (this.openaiKey) {
+    const backend = this.resolveBackend();
+    if (backend === "openai") {
       const model = req.speed === "deep" ? this.openaiDeepModel : this.openaiFastModel;
       return this.callOpenAICompat(req, model);
     }
-    if (this.anthropicKey) {
+    if (backend === "gemini") {
+      const model = req.speed === "deep" ? this.geminiDeepModel : this.geminiFastModel;
+      return this.callGeminiApi(req, model);
+    }
+    if (backend === "anthropic") {
       const model = req.speed === "deep" ? this.anthropicDeepModel : this.anthropicFastModel;
       return this.callAnthropic(req, model);
     }
-    if (this.claudeBin) {
-      return this.callClaudeCli(req);
+    if (backend === "gemini-cli") {
+      return this.callCliToolLoop(this.geminiBin || "gemini", "gemini-cli", req);
+    }
+    if (backend === "claude-cli") {
+      return this.callCliToolLoop(this.claudeBin || "claude", "claude-cli", req);
     }
     const fallback =
-      "当前未配置在线 LLM Key（且未检测到本地 claude CLI）。请在 `.env` 或 macOS Keychain 配置 `LIFE_AGENT_OPENAI_API_KEY` / `LIFE_AGENT_ANTHROPIC_API_KEY`。";
+      "当前未配置在线 LLM API（也未检测到本地 gemini / claude CLI）。请在 `.env` 配置 `LIFE_AGENT_OPENAI_BASE_URL`（如本地 Antigravity Tool API）或 `LIFE_AGENT_GEMINI_API_KEY`。";
     req.onDelta?.(fallback);
     return { text: fallback, toolCalls: [], provider: "offline", model: "deterministic" };
   }
@@ -184,12 +244,13 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
       }));
     }
 
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (this.openaiKey) headers.Authorization = `Bearer ${this.openaiKey}`;
+    else if (isLoopbackUrl(this.openaiBaseUrl)) headers.Authorization = "Bearer local";
+
     const res = await fetch(`${this.openaiBaseUrl}/chat/completions`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${this.openaiKey}`,
-      },
+      headers,
       body: JSON.stringify(body),
     });
     if (!res.ok) {
@@ -219,6 +280,94 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
     }
     if (text && toolCalls.length === 0) req.onDelta?.(text);
     return { text, toolCalls, provider: "openai-compat", model };
+  }
+
+  private async callGeminiApi(req: CompletionRequest, model: string): Promise<CompletionResult> {
+    const contents: Array<Record<string, unknown>> = [];
+    for (const m of req.messages) {
+      if (m.role === "user") {
+        contents.push({ role: "user", parts: [{ text: m.content }] });
+      } else if (m.role === "tool") {
+        let parsedResp: Record<string, unknown>;
+        try {
+          parsedResp = JSON.parse(m.content) as Record<string, unknown>;
+        } catch {
+          parsedResp = { result: m.content };
+        }
+        contents.push({
+          role: "user",
+          parts: [
+            {
+              functionResponse: {
+                name: m.toolName || "tool",
+                response: parsedResp,
+              },
+            },
+          ],
+        });
+      } else {
+        const parts: Array<Record<string, unknown>> = [];
+        if (m.content) parts.push({ text: m.content });
+        for (const tc of m.toolCalls ?? []) {
+          parts.push({ functionCall: { name: tc.name, args: tc.arguments } });
+        }
+        if (parts.length > 0) contents.push({ role: "model", parts });
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      systemInstruction: { parts: [{ text: req.systemPrompt }] },
+      contents,
+      generationConfig: { temperature: 0.3 },
+    };
+    if (req.tools && req.tools.length > 0) {
+      body.tools = [
+        {
+          functionDeclarations: req.tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            parameters: t.parameters,
+          })),
+        },
+      ];
+    }
+
+    const keyQuery = this.geminiKey ? `?key=${encodeURIComponent(this.geminiKey)}` : "";
+    const url = `${this.geminiBaseUrl}/models/${encodeURIComponent(model)}:generateContent${keyQuery}`;
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (this.geminiKey) headers["x-goog-api-key"] = this.geminiKey;
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw new Error(`Gemini API request failed (${res.status}): ${await res.text()}`);
+    }
+    const payload = (await res.json()) as {
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }>;
+        };
+      }>;
+    };
+
+    const textParts: string[] = [];
+    const toolCalls: ToolCall[] = [];
+    for (const part of payload.candidates?.[0]?.content?.parts ?? []) {
+      if (part.text) textParts.push(part.text);
+      if (part.functionCall?.name) {
+        toolCalls.push({
+          id: `gem_${toolCalls.length + 1}`,
+          name: part.functionCall.name,
+          arguments: part.functionCall.args ?? {},
+        });
+      }
+    }
+    const text = textParts.join("\n").trim();
+    if (text && toolCalls.length === 0) req.onDelta?.(text);
+    return { text, toolCalls, provider: "gemini-api", model };
   }
 
   private async callAnthropic(req: CompletionRequest, model: string): Promise<CompletionResult> {
@@ -287,7 +436,11 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
     return { text, toolCalls, provider: "anthropic", model };
   }
 
-  private async callClaudeCli(req: CompletionRequest): Promise<CompletionResult> {
+  private async callCliToolLoop(
+    binary: string,
+    providerLabel: "gemini-cli" | "claude-cli",
+    req: CompletionRequest,
+  ): Promise<CompletionResult> {
     const toolProtocol =
       req.tools && req.tools.length > 0
         ? [
@@ -297,9 +450,7 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
             '<tool_call>{"name":"tool_name","arguments":{...}}</tool_call>',
             "Only call tools when needed. Once you have the tool results, answer the user directly without extra tool tags.",
             "",
-            ...req.tools.map(
-              (t) => `- \`${t.name}\`: ${t.description} | schema: ${JSON.stringify(t.parameters)}`,
-            ),
+            ...req.tools.map((t) => `- \`${t.name}\`: ${t.description} | schema: ${JSON.stringify(t.parameters)}`),
           ].join("\n")
         : "";
 
@@ -318,8 +469,10 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
       .join("\n\n");
 
     const prompt = `<system>\n${req.systemPrompt}${toolProtocol}\n</system>\n\n${transcript}\n\n[Assistant]\n`;
+    const cliArgs = providerLabel === "gemini-cli" ? ["-p", prompt] : ["-p", prompt, "--output-format", "text"];
+
     return new Promise((resolve, reject) => {
-      const child = spawn(this.claudeBin || "claude", ["-p", prompt, "--output-format", "text"], {
+      const child = spawn(binary, cliArgs, {
         stdio: ["ignore", "pipe", "pipe"],
       });
       let stdout = "";
@@ -333,27 +486,29 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
       child.on("error", reject);
       child.on("close", (code) => {
         if (code !== 0) {
-          reject(new Error(`claude CLI exited ${code}: ${stderr.trim()}`));
+          reject(new Error(`${providerLabel} exited ${code}: ${stderr.trim()}`));
           return;
         }
         const { cleanText, toolCalls } = extractInlineToolCalls(stdout.trim());
         if (cleanText && toolCalls.length === 0) req.onDelta?.(cleanText);
-        resolve({ text: cleanText, toolCalls, provider: "claude-cli", model: `claude-${req.speed}` });
+        resolve({ text: cleanText, toolCalls, provider: providerLabel, model: `${providerLabel}-${req.speed}` });
       });
     });
   }
 
   public async transcribeAudio(audioBytes: Uint8Array, mimeType = "audio/m4a"): Promise<TranscriptionResult> {
-    if (this.openaiKey) {
+    if (this.hasOpenAiEndpoint) {
       const ext = mimeType.includes("webm") ? "webm" : mimeType.includes("wav") ? "wav" : "m4a";
       const form = new FormData();
       form.append("model", process.env.LIFE_AGENT_WHISPER_MODEL || "whisper-1");
       const copy = new Uint8Array(audioBytes.byteLength);
       copy.set(audioBytes);
       form.append("file", new Blob([copy], { type: mimeType }), `voice.${ext}`);
+      const headers: Record<string, string> = {};
+      if (this.openaiKey) headers.Authorization = `Bearer ${this.openaiKey}`;
       const res = await fetch(`${this.openaiBaseUrl}/audio/transcriptions`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${this.openaiKey}` },
+        headers,
         body: form,
       });
       if (!res.ok) {

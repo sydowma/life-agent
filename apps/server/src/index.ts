@@ -7,6 +7,12 @@ import { RuntimeStore, VaultDriver } from "@life-agent/core";
 import type { ServerEvent } from "@life-agent/protocol";
 import { createLifeAgentRuntime } from "./app.js";
 
+// Load gitignored repo-root .env automatically when present (Node 24 built-in)
+const rootEnv = path.resolve(import.meta.dirname, "../../../.env");
+if (fs.existsSync(rootEnv) && typeof process.loadEnvFile === "function") {
+  process.loadEnvFile(rootEnv);
+}
+
 function expandHome(input: string): string {
   return input.startsWith("~/") ? path.join(os.homedir(), input.slice(2)) : input;
 }
