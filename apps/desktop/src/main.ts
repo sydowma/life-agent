@@ -34,7 +34,7 @@ async function isServerHealthy(): Promise<boolean> {
 
 async function ensureLocalServer(): Promise<void> {
   if (await isServerHealthy()) return;
-  const serverEntry = path.resolve(import.meta.dirname, "../../server/dist/index.js");
+  const serverEntry = path.resolve(__dirname, "../../server/dist/index.js");
   if (!fs.existsSync(serverEntry)) {
     console.warn(`[desktop] server dist not found at ${serverEntry}; expecting external server at ${SERVER_URL}`);
     return;
@@ -73,7 +73,7 @@ function createMainWindow(): void {
     backgroundColor: "#0b0d12",
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
     webPreferences: {
-      preload: path.resolve(import.meta.dirname, "preload.js"),
+      preload: path.resolve(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
     },
