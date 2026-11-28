@@ -1,4 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import {
@@ -31,6 +34,8 @@ export interface ServerDeps {
   store: RuntimeStore;
   provider?: ProviderAdapter;
   authToken?: string | null;
+  publicBaseUrl?: string | null;
+  webDistDir?: string | null;
   enableCalendar?: boolean;
   gitRepoDirs?: string[];
   broadcast?: (event: ServerEvent) => void;
@@ -241,13 +246,23 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     }),
   );
 
+  // Pairing & device token state (stored in SQLite kv_state)
+  const pendingPairings = new Map<string, { expiresAt: number }>();
+
+  const isAuthorizedToken = (token: string | null | undefined): boolean => {
+    if (!token) return false;
+    if (deps.authToken && token === deps.authToken) return true;
+    const deviceTokens = store.getKv<string[]>("paired_device_tokens", []);
+    return deviceTokens.includes(token);
+  };
+
   // Optional Bearer token guard when exposed beyond localhost (e.g., over Tailscale)
   if (deps.authToken) {
-    const expected = `Bearer ${deps.authToken}`;
     app.use("/v1/*", async (c, next) => {
-      if (c.req.path === "/v1/health") return next();
-      const auth = c.req.header("Authorization");
-      if (auth !== expected) return c.json({ error: "unauthorized" }, 401);
+      if (c.req.path === "/v1/health" || c.req.path === "/v1/pairing/exchange") return next();
+      const raw = c.req.header("Authorization") || "";
+      const token = raw.startsWith("Bearer ") ? raw.slice(7).trim() : "";
+      if (!isAuthorizedToken(token)) return c.json({ error: "unauthorized" }, 401);
       return next();
     });
   }
@@ -463,5 +478,100 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     return c.json(res);
   });
 
-  return { app, runEvolutionTick, getDashboard };
+  // Voice transcription (Whisper STT) with optional auto-filing into daily log or thread
+  app.post("/v1/voice/transcribe", async (c) => {
+    const body = z
+      .object({
+        audioBase64: z.string().min(4),
+        mimeType: z.string().default("audio/m4a"),
+        mode: z.enum(["transcribe_only", "checkin", "note", "chat"]).default("transcribe_only"),
+        threadId: z.string().default("thread_chat"),
+      })
+      .parse(await c.req.json());
+    if (!provider.transcribeAudio) {
+      return c.json({ error: "stt_not_supported_by_provider" }, 501);
+    }
+    try {
+      const bytes = Uint8Array.from(Buffer.from(body.audioBase64, "base64"));
+      const stt = await provider.transcribeAudio(bytes, body.mimeType);
+      let actionResult: unknown = null;
+      if (stt.text) {
+        const today = formatDateISO(new Date());
+        if (body.mode === "checkin") {
+          const res = vault.ingestCheckinText(stt.text, today);
+          emit(store.appendEvent({ event: "checkin.updated", checkin: res.state }));
+          actionResult = res;
+        } else if (body.mode === "note") {
+          const target = vault.ensureDailyFile(today);
+          vault.appendBulletToSection(target.rel, "## 今日记录", stt.text);
+          actionResult = { path: target.rel };
+        } else if (body.mode === "chat") {
+          actionResult = await handleThreadMessage(body.threadId, { text: stt.text, speed: "fast" });
+        }
+      }
+      return c.json({ text: stt.text, provider: stt.provider, actionResult });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  // Mobile QR / One-time code device pairing (T3 Connect-inspired)
+  app.post("/v1/pairing/create", (c) => {
+    const code = String(crypto.randomInt(100000, 999999));
+    const expiresAt = Date.now() + 5 * 60 * 1000;
+    pendingPairings.set(code, { expiresAt });
+    const baseUrl = deps.publicBaseUrl || `http://${os.hostname()}:${process.env.LIFE_AGENT_PORT || 8787}`;
+    const pairingUri = `lifeagent://pair?url=${encodeURIComponent(baseUrl)}&code=${code}`;
+    return c.json({
+      code,
+      serverUrl: baseUrl,
+      pairingUri,
+      expiresAt: new Date(expiresAt).toISOString(),
+    });
+  });
+
+  app.post("/v1/pairing/exchange", async (c) => {
+    const body = z
+      .object({ code: z.string().length(6), deviceName: z.string().max(80).default("mobile") })
+      .parse(await c.req.json());
+    const entry = pendingPairings.get(body.code);
+    if (!entry || entry.expiresAt < Date.now()) {
+      pendingPairings.delete(body.code);
+      return c.json({ error: "invalid_or_expired_code" }, 401);
+    }
+    pendingPairings.delete(body.code);
+    const deviceToken = `la_dev_${crypto.randomBytes(24).toString("hex")}`;
+    const existing = store.getKv<string[]>("paired_device_tokens", []);
+    store.setKv("paired_device_tokens", [...existing.slice(-15), deviceToken]);
+    return c.json({ token: deviceToken, deviceName: body.deviceName });
+  });
+
+  // Optional built Web/PWA static serving for single-port Electron & Tailscale usage
+  if (deps.webDistDir && fs.existsSync(deps.webDistDir)) {
+    const distRoot = path.resolve(deps.webDistDir);
+    const mimeByExt: Record<string, string> = {
+      ".html": "text/html; charset=utf-8",
+      ".js": "application/javascript; charset=utf-8",
+      ".css": "text/css; charset=utf-8",
+      ".json": "application/json; charset=utf-8",
+      ".webmanifest": "application/manifest+json; charset=utf-8",
+      ".svg": "image/svg+xml",
+      ".png": "image/png",
+    };
+    app.get("*", (c) => {
+      if (c.req.path.startsWith("/v1/")) return c.json({ error: "not_found" }, 404);
+      const reqRel = c.req.path === "/" ? "index.html" : c.req.path.replace(/^\/+/, "");
+      const candidate = path.resolve(distRoot, reqRel);
+      const target =
+        candidate.startsWith(distRoot) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
+          ? candidate
+          : path.join(distRoot, "index.html");
+      const ext = path.extname(target);
+      return new Response(fs.readFileSync(target), {
+        headers: { "Content-Type": mimeByExt[ext] || "application/octet-stream" },
+      });
+    });
+  }
+
+  return { app, runEvolutionTick, getDashboard, isAuthorizedToken };
 }

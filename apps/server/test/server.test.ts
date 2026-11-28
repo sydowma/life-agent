@@ -17,6 +17,9 @@ const fakeProvider: ProviderAdapter = {
     req.onDelta?.("先推进 O1，别开新坑。");
     return { text: "教练反馈：先推进 O1，别开新坑。", provider: "fake", model: "fake-fast" };
   },
+  async transcribeAudio() {
+    return { text: "完成 精听 A 语音打卡测试", provider: "fake-whisper" };
+  },
 };
 
 function setupServer() {
@@ -128,6 +131,33 @@ describe("@life-agent/server integration", () => {
     expect(t1.actions).toContain("morning");
     const t2 = await runEvolutionTick(new Date("2026-11-29T09:45:00"));
     expect(t2.actions).toEqual([]);
+
+    // 5. Pairing code -> device token exchange + voice check-in
+    const pairCreate = await app.request("/v1/pairing/create", { method: "POST" });
+    expect(pairCreate.status).toBe(200);
+    const { code } = (await pairCreate.json()) as { code: string };
+    expect(code).toHaveLength(6);
+
+    const pairEx = await app.request("/v1/pairing/exchange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, deviceName: "Mark iPhone" }),
+    });
+    expect(pairEx.status).toBe(200);
+    const { token } = (await pairEx.json()) as { token: string };
+    expect(token.startsWith("la_dev_")).toBe(true);
+
+    const voiceRes = await app.request("/v1/voice/transcribe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        audioBase64: Buffer.from("fake-audio").toString("base64"),
+        mode: "checkin",
+      }),
+    });
+    expect(voiceRes.status).toBe(200);
+    const voiceJson = (await voiceRes.json()) as { text: string };
+    expect(voiceJson.text).toContain("语音打卡测试");
 
     store.close();
   });

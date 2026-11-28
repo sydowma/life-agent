@@ -71,6 +71,10 @@ export const api = {
   vaultFile: (filePath: string) =>
     req<{ path: string; content: string }>(`/v1/vault/file?path=${encodeURIComponent(filePath)}`),
   kbSearch: (q: string) => req<{ query: string; citations: EvidenceCitation[] }>(`/v1/kb/search?q=${encodeURIComponent(q)}`),
+  createPairing: () =>
+    req<{ code: string; serverUrl: string; pairingUri: string; expiresAt: string }>("/v1/pairing/create", {
+      method: "POST",
+    }),
 };
 
 export function connectEventStream(onEvent: (ev: ServerEvent) => void): () => void {

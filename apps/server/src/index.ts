@@ -36,10 +36,15 @@ const broadcast = (event: ServerEvent) => {
   }
 };
 
-const { app, runEvolutionTick } = createLifeAgentRuntime({
+const webDistDir = path.resolve(import.meta.dirname, "../../web/dist");
+const publicBaseUrl = process.env.LIFE_AGENT_PUBLIC_URL?.trim() || null;
+
+const { app, runEvolutionTick, isAuthorizedToken } = createLifeAgentRuntime({
   vault,
   store,
   authToken,
+  publicBaseUrl,
+  webDistDir,
   gitRepoDirs,
   broadcast,
 });
@@ -57,7 +62,7 @@ server.on("upgrade", (req, socket, head) => {
   }
   if (authToken) {
     const token = url.searchParams.get("token") || req.headers.authorization?.replace(/^Bearer\s+/i, "");
-    if (token !== authToken) {
+    if (!isAuthorizedToken(token)) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;

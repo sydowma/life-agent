@@ -14,6 +14,8 @@
     "test:watch": "vitest",
     "dev:server": "pnpm --filter @life-agent/server dev",
     "dev:web": "pnpm --filter @life-agent/web dev",
+    "dev:desktop": "pnpm --filter @life-agent/desktop dev",
+    "dev:mobile": "pnpm --filter @life-agent/mobile start",
     "start:server": "pnpm --filter @life-agent/server start"
   },
   "devDependencies": {

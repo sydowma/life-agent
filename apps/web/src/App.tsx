@@ -2,7 +2,17 @@ import React, { useEffect, useState } from "react";
 import type { Decision, DiffApproval, MirrorDashboard, Thread, TurnItem } from "@life-agent/protocol";
 import { api, connectEventStream } from "./api";
 
-type Tab = "mirror" | "coach" | "decisions" | "approvals" | "vault";
+type Tab = "mirror" | "coach" | "decisions" | "approvals" | "vault" | "pair";
+
+declare global {
+  interface Window {
+    lifeAgentDesktop?: {
+      isDesktop: true;
+      onNavigateTab: (cb: (tab: string) => void) => () => void;
+      onQuickCapture: (cb: () => void) => () => void;
+    };
+  }
+}
 
 function DiffView({ diff }: { diff: string }) {
   return (
@@ -50,6 +60,10 @@ export function App() {
   const [decRisk, setDecRisk] = useState("");
   const [decDays, setDecDays] = useState(30);
   const [decChallenge, setDecChallenge] = useState<string | null>(null);
+  const [pairing, setPairing] = useState<{ code: string; serverUrl: string; pairingUri: string; expiresAt: string } | null>(
+    null,
+  );
+  const chatInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const refreshCore = async () => {
     const [h, d, t, decs, aprs] = await Promise.all([
@@ -93,6 +107,24 @@ export function App() {
     void api.vaultFiles().then((r) => setVaultFiles(r.files));
     void api.vaultFile(selectedFile).then((r) => setFileContent(r.content)).catch(() => setFileContent(""));
   }, [tab, selectedFile]);
+
+  useEffect(() => {
+    const bridge = window.lifeAgentDesktop;
+    if (!bridge) return;
+    const offNav = bridge.onNavigateTab((next) => {
+      if (["mirror", "coach", "decisions", "approvals", "vault", "pair"].includes(next)) {
+        setTab(next as Tab);
+      }
+    });
+    const offQuick = bridge.onQuickCapture(() => {
+      setTab("coach");
+      setTimeout(() => chatInputRef.current?.focus(), 50);
+    });
+    return () => {
+      offNav();
+      offQuick();
+    };
+  }, []);
 
   const handleAction = async (action: Parameters<typeof api.checkinAction>[0]) => {
     await api.checkinAction(action);
@@ -188,6 +220,15 @@ export function App() {
           </button>
           <button className={tab === "vault" ? "active" : ""} onClick={() => setTab("vault")}>
             <span>Vault</span>
+          </button>
+          <button
+            className={tab === "pair" ? "active" : ""}
+            onClick={() => {
+              setTab("pair");
+              void api.createPairing().then(setPairing);
+            }}
+          >
+            <span>Pair Mobile</span>
           </button>
         </nav>
       </aside>
@@ -415,6 +456,7 @@ export function App() {
 
               <form onSubmit={handleSendChat} className="btn-row">
                 <input
+                  ref={chatInputRef}
                   className="input"
                   value={chatInput}
                   onChange={(e) => setChatInput(e.target.value)}
@@ -547,6 +589,33 @@ export function App() {
                 {fileContent || "(empty)"}
               </div>
             </div>
+          </div>
+        )}
+
+        {tab === "pair" && (
+          <div className="card">
+            <div className="card-title">
+              <span>Pair Mobile App (Tailscale / LAN · 5-Min One-Time Code)</span>
+              <button className="btn primary" onClick={() => void api.createPairing().then(setPairing)}>
+                刷新配对码
+              </button>
+            </div>
+            {pairing ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div>
+                  Server URL: <code>{pairing.serverUrl}</code>
+                </div>
+                <div style={{ fontSize: 28, fontWeight: 700, letterSpacing: "0.18em", color: "var(--accent)" }}>
+                  {pairing.code}
+                </div>
+                <div className="cite">Pairing URI: {pairing.pairingUri}</div>
+                <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                  在移动端 App 输入 Server URL（推荐 Tailscale 地址）与 6 位一次性配对码，即可换取设备专属 Token。有效期至 {pairing.expiresAt}。
+                </div>
+              </div>
+            ) : (
+              <div style={{ color: "var(--muted)" }}>点击「刷新配对码」生成一次性配对信息。</div>
+            )}
           </div>
         )}
       </main>

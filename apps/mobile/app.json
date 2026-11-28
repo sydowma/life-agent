@@ -1,0 +1,21 @@
+{
+  "expo": {
+    "name": "Life Agent",
+    "slug": "life-agent",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "scheme": "lifeagent",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.sydowma.lifeagent",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "Record short voice reflections and decision notes for Whisper transcription.",
+        "NSFaceIDUsageDescription": "Confirm approved changes to your core Values, Principles, and OKRs."
+      }
+    },
+    "android": {
+      "package": "com.sydowma.lifeagent"
+    }
+  }
+}

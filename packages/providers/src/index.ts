@@ -1,6 +1,14 @@
 import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 export type ProviderSpeed = "fast" | "deep";
+
+export interface TranscriptionResult {
+  text: string;
+  provider: string;
+}
 
 export interface CompletionRequest {
   systemPrompt: string;
@@ -18,6 +26,7 @@ export interface CompletionResult {
 export interface ProviderAdapter {
   readonly name: string;
   complete(req: CompletionRequest): Promise<CompletionResult>;
+  transcribeAudio?(audioBytes: Uint8Array, mimeType?: string): Promise<TranscriptionResult>;
 }
 
 function readKeychainSecret(account: string, service = "personal-ops-kb"): string | null {
@@ -201,5 +210,47 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
         resolve({ text: stdout.trim(), provider: "claude-cli", model: `claude-${req.speed}` });
       });
     });
+  }
+
+  public async transcribeAudio(audioBytes: Uint8Array, mimeType = "audio/m4a"): Promise<TranscriptionResult> {
+    if (this.openaiKey) {
+      const ext = mimeType.includes("webm") ? "webm" : mimeType.includes("wav") ? "wav" : "m4a";
+      const form = new FormData();
+      form.append("model", process.env.LIFE_AGENT_WHISPER_MODEL || "whisper-1");
+      const copy = new Uint8Array(audioBytes.byteLength);
+      copy.set(audioBytes);
+      form.append("file", new Blob([copy], { type: mimeType }), `voice.${ext}`);
+      const res = await fetch(`${this.openaiBaseUrl}/audio/transcriptions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.openaiKey}` },
+        body: form,
+      });
+      if (!res.ok) {
+        throw new Error(`Whisper transcription failed (${res.status}): ${await res.text()}`);
+      }
+      const data = (await res.json()) as { text?: string };
+      return { text: (data.text || "").trim(), provider: "openai-whisper" };
+    }
+
+    const whisperCli = whichBinary("whisper-cli");
+    const whisperModel = process.env.LIFE_AGENT_WHISPER_LOCAL_MODEL?.trim();
+    if (whisperCli && whisperModel && fs.existsSync(whisperModel)) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "life-agent-stt-"));
+      const audioFile = path.join(tmpDir, "input.wav");
+      try {
+        fs.writeFileSync(audioFile, audioBytes);
+        const out = execFileSync(whisperCli, ["-m", whisperModel, "-f", audioFile, "-nt"], {
+          encoding: "utf8",
+          timeout: 60000,
+        });
+        return { text: out.trim(), provider: "local-whisper-cli" };
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+
+    throw new Error(
+      "No Whisper STT backend configured. Set LIFE_AGENT_OPENAI_API_KEY (for cloud Whisper) or LIFE_AGENT_WHISPER_LOCAL_MODEL + whisper-cli.",
+    );
   }
 }
