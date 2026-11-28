@@ -1,12 +1,4 @@
-import type {
-  CheckinAction,
-  CheckinState,
-  CreateDecisionRequest,
-  Decision,
-  DiffApproval,
-  MirrorDashboard,
-  TurnItem,
-} from "@life-agent/protocol";
+import type { DiffApproval, Thread, TurnItem } from "@life-agent/protocol";
 import { MemoryQueueStorage, OfflineMutationQueue } from "./offlineQueue";
 
 export interface ConnectionConfig {
@@ -31,9 +23,7 @@ export class MobileAgentClient {
       ...init,
       headers: { ...this.headers(), ...(init?.headers as Record<string, string> | undefined) },
     });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}: ${await res.text()}`);
-    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
     return (await res.json()) as T;
   }
 
@@ -50,12 +40,23 @@ export class MobileAgentClient {
     return this.config;
   }
 
-  dashboard(): Promise<MirrorDashboard> {
-    return this.request<MirrorDashboard>("/v1/mirror/dashboard");
+  threads(): Promise<{ threads: Thread[] }> {
+    return this.request("/v1/threads");
+  }
+
+  createThread(title: string): Promise<{ thread: Thread }> {
+    return this.request("/v1/threads", {
+      method: "POST",
+      body: JSON.stringify({ kind: "chat", title }),
+    });
+  }
+
+  deleteThread(id: string): Promise<{ ok: boolean }> {
+    return this.request(`/v1/threads/${id}`, { method: "DELETE" });
   }
 
   threadItems(threadId: string): Promise<{ items: TurnItem[] }> {
-    return this.request<{ items: TurnItem[] }>(`/v1/threads/${threadId}/items`);
+    return this.request(`/v1/threads/${threadId}/items`);
   }
 
   sendMessage(threadId: string, text: string, speed: "fast" | "deep"): Promise<{ assistantItem: TurnItem }> {
@@ -65,66 +66,10 @@ export class MobileAgentClient {
     });
   }
 
-  async checkinAction(action: CheckinAction): Promise<{ checkin?: CheckinState; queued: boolean }> {
-    try {
-      const res = await this.request<{ checkin: CheckinState }>("/v1/checkin", {
-        method: "POST",
-        body: JSON.stringify({ action, clientRequestId: `mob_act_${Date.now()}` }),
-      });
-      return { checkin: res.checkin, queued: false };
-    } catch {
-      await this.queue.enqueue("/v1/checkin", { action });
-      return { queued: true };
-    }
-  }
-
-  async checkinText(text: string): Promise<{ checkin?: CheckinState; queued: boolean }> {
-    try {
-      const res = await this.request<{ checkin: CheckinState }>("/v1/checkin", {
-        method: "POST",
-        body: JSON.stringify({ text, clientRequestId: `mob_txt_${Date.now()}` }),
-      });
-      return { checkin: res.checkin, queued: false };
-    } catch {
-      await this.queue.enqueue("/v1/checkin", { text });
-      return { queued: true };
-    }
-  }
-
-  decisions(): Promise<{ decisions: Decision[] }> {
-    return this.request("/v1/decisions");
-  }
-
-  async createDecision(payload: CreateDecisionRequest): Promise<{ decision?: Decision; queued: boolean }> {
-    try {
-      const res = await this.request<{ decision: Decision }>("/v1/decisions", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      return { decision: res.decision, queued: false };
-    } catch {
-      await this.queue.enqueue("/v1/decisions", payload as unknown as Record<string, unknown>);
-      return { queued: true };
-    }
-  }
-
-  approvals(): Promise<{ approvals: DiffApproval[] }> {
-    return this.request("/v1/approvals");
-  }
-
   resolveApproval(id: string, decision: "approve" | "reject"): Promise<{ approval: DiffApproval }> {
     return this.request(`/v1/approvals/${id}/resolve`, {
       method: "POST",
       body: JSON.stringify({ decision }),
-    });
-  }
-
-  flushOfflineQueue(): Promise<{ sent: number; remaining: number }> {
-    return this.queue.flush(async (item) => {
-      await this.request(item.endpoint, {
-        method: "POST",
-        body: JSON.stringify(item.payload),
-      });
     });
   }
 }

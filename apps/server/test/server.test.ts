@@ -159,6 +159,23 @@ describe("@life-agent/server integration", () => {
     const voiceJson = (await voiceRes.json()) as { text: string };
     expect(voiceJson.text).toContain("语音打卡测试");
 
+    // 6. Session lifecycle: create -> rename -> delete
+    const createdThr = await app.request("/v1/threads", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: "chat", title: "Temp Session" }),
+    });
+    expect(createdThr.status).toBe(201);
+    const { thread: thr } = (await createdThr.json()) as { thread: { id: string } };
+    const renamed = await app.request(`/v1/threads/${thr.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Renamed Session" }),
+    });
+    expect(renamed.status).toBe(200);
+    const deleted = await app.request(`/v1/threads/${thr.id}`, { method: "DELETE" });
+    expect(deleted.status).toBe(200);
+
     store.close();
   });
 

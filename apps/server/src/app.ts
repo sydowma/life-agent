@@ -242,7 +242,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     cors({
       origin: "*",
       allowHeaders: ["Content-Type", "Authorization"],
-      allowMethods: ["GET", "POST", "OPTIONS"],
+      allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     }),
   );
 
@@ -292,6 +292,21 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       .parse(await c.req.json());
     const thread = store.createThread(body.kind, body.title);
     return c.json({ thread }, 201);
+  });
+
+  app.patch("/v1/threads/:id", async (c) => {
+    const id = c.req.param("id");
+    const body = z.object({ title: z.string().min(1).max(120) }).parse(await c.req.json());
+    const thread = store.renameThread(id, body.title);
+    if (!thread) return c.json({ error: "thread_not_found" }, 404);
+    return c.json({ thread });
+  });
+
+  app.delete("/v1/threads/:id", (c) => {
+    const id = c.req.param("id");
+    const deleted = store.deleteThread(id);
+    if (!deleted) return c.json({ error: "thread_not_found" }, 404);
+    return c.json({ ok: true, id });
   });
 
   app.get("/v1/threads/:id/items", (c) => {

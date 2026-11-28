@@ -9,98 +9,83 @@ import {
   View,
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
-import type { CheckinAction, Decision, DiffApproval, MirrorDashboard, TurnItem } from "@life-agent/protocol";
+import type { Thread, TurnItem } from "@life-agent/protocol";
 import { MobileAgentClient } from "./src/client";
-
-type MobileTab = "today" | "coach" | "decisions" | "approvals" | "pair";
 
 export default function App() {
   const [serverUrl, setServerUrl] = useState("http://127.0.0.1:8787");
-  const [pairCode, setPairCode] = useState("");
   const [token, setToken] = useState("");
-  const [tab, setTab] = useState<MobileTab>("today");
-  const [statusMsg, setStatusMsg] = useState<string>("");
-  const [queuedCount, setQueuedCount] = useState(0);
+  const [pairCode, setPairCode] = useState("");
+  const [showSessions, setShowSessions] = useState(false);
+  const [showPair, setShowPair] = useState(false);
 
-  const [dashboard, setDashboard] = useState<MirrorDashboard | null>(null);
-  const [checkinNote, setCheckinNote] = useState("");
-  const [chatItems, setChatItems] = useState<TurnItem[]>([]);
-  const [chatInput, setChatInput] = useState("");
+  const [threads, setThreads] = useState<Thread[]>([]);
+  const [activeId, setActiveId] = useState("");
+  const [items, setItems] = useState<TurnItem[]>([]);
+  const [input, setInput] = useState("");
   const [speed, setSpeed] = useState<"fast" | "deep">("fast");
-  const [decisions, setDecisions] = useState<Decision[]>([]);
-  const [approvals, setApprovals] = useState<DiffApproval[]>([]);
-
-  const [decTitle, setDecTitle] = useState("");
-  const [decThesis, setDecThesis] = useState("");
-  const [decRisk, setDecRisk] = useState("");
+  const [sending, setSending] = useState(false);
+  const [errorMsg, setErrorMsg] = useState("");
 
   const client = useMemo(() => new MobileAgentClient({ serverUrl, token }), [serverUrl, token]);
 
-  const syncAll = async () => {
+  const loadSessions = async () => {
     try {
-      await client.flushOfflineQueue();
-      setQueuedCount(await client.queue.pendingCount());
-      const [d, itemsRes, decRes, aprRes] = await Promise.all([
-        client.dashboard(),
-        client.threadItems("thread_chat"),
-        client.decisions(),
-        client.approvals(),
-      ]);
-      setDashboard(d);
-      setChatItems(itemsRes.items);
-      setDecisions(decRes.decisions);
-      setApprovals(aprRes.approvals);
-      setStatusMsg("");
+      const res = await client.threads();
+      setThreads(res.threads);
+      if (!activeId && res.threads[0]) setActiveId(res.threads[0].id);
+      setErrorMsg("");
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Offline mode");
+      setErrorMsg(err instanceof Error ? err.message : "Disconnected");
     }
   };
 
   useEffect(() => {
-    void syncAll();
+    void loadSessions();
   }, [client]);
 
-  const onCheckinAction = async (action: CheckinAction) => {
-    const res = await client.checkinAction(action);
-    setQueuedCount(await client.queue.pendingCount());
-    if (res.queued) setStatusMsg("已暂存离线队列，恢复网络后自动同步");
-    else await syncAll();
+  useEffect(() => {
+    if (!activeId) return;
+    void client.threadItems(activeId).then((r) => setItems(r.items)).catch(() => {});
+  }, [client, activeId]);
+
+  const onNewSession = async () => {
+    const { thread } = await client.createThread(`Session ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
+    setThreads((prev) => [thread, ...prev]);
+    setActiveId(thread.id);
+    setItems([]);
+    setShowSessions(false);
   };
 
-  const onSubmitNote = async () => {
-    if (!checkinNote.trim()) return;
-    const res = await client.checkinText(checkinNote.trim());
-    setCheckinNote("");
-    setQueuedCount(await client.queue.pendingCount());
-    if (!res.queued) await syncAll();
+  const onDeleteSession = async (id: string) => {
+    await client.deleteThread(id);
+    const next = threads.filter((t) => t.id !== id);
+    setThreads(next);
+    if (activeId === id) setActiveId(next[0]?.id ?? "");
   };
 
-  const onSendChat = async () => {
-    if (!chatInput.trim()) return;
-    const text = chatInput.trim();
-    setChatInput("");
-    try {
-      await client.sendMessage("thread_chat", text, speed);
-      await syncAll();
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "发送失败");
+  const onSend = async () => {
+    const text = input.trim();
+    if (!text || sending) return;
+    let targetId = activeId;
+    if (!targetId) {
+      const { thread } = await client.createThread(text.slice(0, 24));
+      setThreads((prev) => [thread, ...prev]);
+      setActiveId(thread.id);
+      targetId = thread.id;
     }
-  };
-
-  const onCreateDecision = async () => {
-    if (!decTitle.trim() || !decThesis.trim()) return;
-    await client.createDecision({
-      title: decTitle.trim(),
-      thesis: decThesis.trim(),
-      expectedOutcome: "T+30 校准验证",
-      keyRisk: decRisk.trim() || "待补充",
-      reviewInDays: 30,
-      challengeWithCoach: false,
-    });
-    setDecTitle("");
-    setDecThesis("");
-    setDecRisk("");
-    await syncAll();
+    setInput("");
+    setSending(true);
+    setErrorMsg("");
+    try {
+      await client.sendMessage(targetId, text, speed);
+      const r = await client.threadItems(targetId);
+      setItems(r.items);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Send failed");
+    } finally {
+      setSending(false);
+    }
   };
 
   const onPair = async () => {
@@ -108,295 +93,199 @@ export default function App() {
       const paired = await client.pairWithCode(serverUrl, pairCode.trim());
       setToken(paired.token);
       setPairCode("");
-      setTab("today");
-      setStatusMsg("配对成功");
+      setShowPair(false);
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "配对失败");
+      setErrorMsg(err instanceof Error ? err.message : "Pairing failed");
     }
   };
+
+  const activeTitle = threads.find((t) => t.id === activeId)?.title ?? "Life Agent";
 
   return (
     <SafeAreaView style={styles.container}>
       <StatusBar style="light" />
       <View style={styles.header}>
-        <Text style={styles.title}>Life Agent</Text>
-        <View style={styles.row}>
-          {queuedCount > 0 && <Text style={styles.badgeWarn}>Offline Q: {queuedCount}</Text>}
-          <TouchableOpacity onPress={() => void syncAll()}>
-            <Text style={styles.badge}>Sync</Text>
-          </TouchableOpacity>
-        </View>
+        <TouchableOpacity onPress={() => setShowSessions((v) => !v)}>
+          <Text style={styles.headerBtn}>☰ Sessions</Text>
+        </TouchableOpacity>
+        <Text style={styles.title} numberOfLines={1}>
+          {activeTitle}
+        </Text>
+        <TouchableOpacity onPress={() => void onNewSession()}>
+          <Text style={styles.headerBtn}>+ New</Text>
+        </TouchableOpacity>
       </View>
 
-      {statusMsg ? <Text style={styles.statusBanner}>{statusMsg}</Text> : null}
-
-      <ScrollView style={styles.body} contentContainerStyle={styles.bodyContent}>
-        {tab === "today" && (
-          <>
-            <View style={styles.card}>
-              <Text style={styles.cardTitle}>
-                {dashboard ? `${dashboard.date} ${dashboard.weekday} · 3s Check-in` : "3s Evening Check-in"}
-              </Text>
-              <View style={styles.wrapRow}>
-                <TouchableOpacity style={styles.btn} onPress={() => void onCheckinAction("toggle_main")}>
-                  <Text style={styles.btnText}>
-                    {dashboard?.habits.today.mainOutputDone ? "✅" : "⬜"} Main Output
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.btn} onPress={() => void onCheckinAction("english_std")}>
-                  <Text style={styles.btnText}>🎧 英语标准</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.btn} onPress={() => void onCheckinAction("english_mvh")}>
-                  <Text style={styles.btnText}>⚡ MVH</Text>
-                </TouchableOpacity>
-                {(["A", "B", "C"] as const).map((r) => (
-                  <TouchableOpacity key={r} style={styles.btn} onPress={() => void onCheckinAction(`rate_${r}`)}>
-                    <Text style={styles.btnText}>评级 {r}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
+      {showSessions && (
+        <View style={styles.drawer}>
+          {threads.map((t) => (
+            <View key={t.id} style={[styles.sessionRow, t.id === activeId && styles.sessionActive]}>
+              <TouchableOpacity
+                style={{ flex: 1 }}
+                onPress={() => {
+                  setActiveId(t.id);
+                  setShowSessions(false);
+                }}
+              >
+                <Text style={styles.sessionText}>{t.title}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={() => void onDeleteSession(t.id)}>
+                <Text style={styles.muted}>×</Text>
+              </TouchableOpacity>
+            </View>
+          ))}
+          <TouchableOpacity onPress={() => setShowPair((v) => !v)}>
+            <Text style={styles.headerBtn}>{showPair ? "Hide Pairing" : "Pair Server"}</Text>
+          </TouchableOpacity>
+          {showPair && (
+            <View style={{ gap: 8 }}>
               <TextInput
                 style={styles.input}
-                placeholder="一句话记今日交付 / 漂移..."
+                value={serverUrl}
+                onChangeText={setServerUrl}
+                placeholder="Server URL"
                 placeholderTextColor="#7b869c"
-                value={checkinNote}
-                onChangeText={setCheckinNote}
+                autoCapitalize="none"
               />
-              <TouchableOpacity style={styles.primaryBtn} onPress={() => void onSubmitNote()}>
-                <Text style={styles.primaryBtnText}>写入今日证据</Text>
+              <TextInput
+                style={styles.input}
+                value={pairCode}
+                onChangeText={setPairCode}
+                placeholder="6-digit code"
+                placeholderTextColor="#7b869c"
+                keyboardType="number-pad"
+              />
+              <TouchableOpacity style={styles.sendBtn} onPress={() => void onPair()}>
+                <Text style={styles.sendBtnText}>Pair</Text>
               </TouchableOpacity>
             </View>
+          )}
+        </View>
+      )}
 
-            {dashboard && dashboard.anomalies.length > 0 && (
-              <View style={styles.card}>
-                <Text style={styles.cardTitle}>Mirror Reality Alerts</Text>
-                {dashboard.anomalies.map((a, i) => (
-                  <Text key={i} style={styles.alertText}>
-                    • {a.message}
-                  </Text>
-                ))}
+      {errorMsg ? <Text style={styles.error}>{errorMsg}</Text> : null}
+
+      <ScrollView style={styles.messages} contentContainerStyle={{ padding: 14, gap: 10 }}>
+        {items.map((it) => {
+          if (it.type === "message") {
+            return (
+              <View key={it.id} style={[styles.bubble, it.role === "user" ? styles.userBubble : styles.botBubble]}>
+                <Text style={styles.msgText}>{it.text}</Text>
               </View>
-            )}
-          </>
-        )}
-
-        {tab === "coach" && (
-          <View style={styles.card}>
-            <View style={styles.rowBetween}>
-              <Text style={styles.cardTitle}>Pocket Socratic Coach</Text>
-              <TouchableOpacity onPress={() => setSpeed(speed === "fast" ? "deep" : "fast")}>
-                <Text style={styles.badge}>{speed.toUpperCase()}</Text>
-              </TouchableOpacity>
-            </View>
-            {chatItems.map((it) =>
-              it.type === "message" ? (
-                <View key={it.id} style={[styles.msg, it.role === "user" ? styles.msgUser : styles.msgBot]}>
-                  <Text style={styles.msgText}>{it.text}</Text>
-                </View>
-              ) : null,
-            )}
-            <TextInput
-              style={styles.input}
-              placeholder="问教练或记录此刻盲区..."
-              placeholderTextColor="#7b869c"
-              value={chatInput}
-              onChangeText={setChatInput}
-            />
-            <TouchableOpacity style={styles.primaryBtn} onPress={() => void onSendChat()}>
-              <Text style={styles.primaryBtnText}>发送</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-
-        {tab === "decisions" && (
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>Decision Guard (T+30)</Text>
-            <TextInput
-              style={styles.input}
-              placeholder="决策标题"
-              placeholderTextColor="#7b869c"
-              value={decTitle}
-              onChangeText={setDecTitle}
-            />
-            <TextInput
-              style={styles.input}
-              placeholder="核心论点（为什么这么判断？）"
-              placeholderTextColor="#7b869c"
-              value={decThesis}
-              onChangeText={setDecThesis}
-            />
-            <TextInput
-              style={styles.input}
-              placeholder="最大风险 / 证伪条件"
-              placeholderTextColor="#7b869c"
-              value={decRisk}
-              onChangeText={setDecRisk}
-            />
-            <TouchableOpacity style={styles.primaryBtn} onPress={() => void onCreateDecision()}>
-              <Text style={styles.primaryBtnText}>写入决策账本</Text>
-            </TouchableOpacity>
-            {decisions.map((d) => (
-              <View key={d.id} style={styles.subCard}>
-                <Text style={styles.msgText}>{d.title}</Text>
+            );
+          }
+          if (it.type === "approval") {
+            return (
+              <View key={it.id} style={styles.botBubble}>
                 <Text style={styles.muted}>
-                  {d.isDue ? `DUE ${d.reviewAt}` : `${d.status} · ${d.reviewAt}`}
+                  Diff Approval · {it.path} ({it.status})
                 </Text>
+                <Text style={styles.msgText}>{it.reason}</Text>
+                {it.status === "pending" && (
+                  <View style={{ flexDirection: "row", gap: 8, marginTop: 8 }}>
+                    <TouchableOpacity
+                      style={styles.sendBtn}
+                      onPress={() => void client.resolveApproval(it.approvalId, "approve").then(() => loadSessions())}
+                    >
+                      <Text style={styles.sendBtnText}>Approve</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.pill}
+                      onPress={() => void client.resolveApproval(it.approvalId, "reject").then(() => loadSessions())}
+                    >
+                      <Text style={styles.msgText}>Reject</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
               </View>
-            ))}
-          </View>
-        )}
-
-        {tab === "approvals" && (
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>Identity Diff Approvals</Text>
-            {approvals.length === 0 ? (
-              <Text style={styles.muted}>暂无待审批的身份/原则变更。</Text>
-            ) : (
-              approvals.map((a) => (
-                <View key={a.id} style={styles.subCard}>
-                  <Text style={styles.msgText}>
-                    {a.path} ({a.status})
-                  </Text>
-                  <Text style={styles.muted}>{a.reason}</Text>
-                  {a.status === "pending" && (
-                    <View style={styles.wrapRow}>
-                      <TouchableOpacity
-                        style={styles.primaryBtn}
-                        onPress={() => void client.resolveApproval(a.id, "approve").then(syncAll)}
-                      >
-                        <Text style={styles.primaryBtnText}>Approve &amp; Commit</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={styles.btn}
-                        onPress={() => void client.resolveApproval(a.id, "reject").then(syncAll)}
-                      >
-                        <Text style={styles.btnText}>Reject</Text>
-                      </TouchableOpacity>
-                    </View>
-                  )}
-                </View>
-              ))
-            )}
-          </View>
-        )}
-
-        {tab === "pair" && (
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>Pair with Desktop / Server</Text>
-            <TextInput
-              style={styles.input}
-              placeholder="Server URL (e.g. http://100.x.y.z:8787)"
-              placeholderTextColor="#7b869c"
-              value={serverUrl}
-              onChangeText={setServerUrl}
-              autoCapitalize="none"
-            />
-            <TextInput
-              style={styles.input}
-              placeholder="6-digit pairing code"
-              placeholderTextColor="#7b869c"
-              value={pairCode}
-              onChangeText={setPairCode}
-              keyboardType="number-pad"
-            />
-            <TouchableOpacity style={styles.primaryBtn} onPress={() => void onPair()}>
-              <Text style={styles.primaryBtnText}>完成配对</Text>
-            </TouchableOpacity>
-          </View>
-        )}
+            );
+          }
+          return null;
+        })}
       </ScrollView>
 
-      <View style={styles.tabBar}>
-        {(["today", "coach", "decisions", "approvals", "pair"] as const).map((t) => (
-          <TouchableOpacity key={t} style={styles.tabBtn} onPress={() => setTab(t)}>
-            <Text style={[styles.tabText, tab === t && styles.tabTextActive]}>{t}</Text>
+      <View style={styles.composer}>
+        <TextInput
+          style={styles.input}
+          value={input}
+          onChangeText={setInput}
+          placeholder="Message Life Agent..."
+          placeholderTextColor="#7b869c"
+          multiline
+        />
+        <View style={styles.composerBar}>
+          <TouchableOpacity style={styles.pill} onPress={() => setSpeed(speed === "fast" ? "deep" : "fast")}>
+            <Text style={styles.muted}>{speed.toUpperCase()}</Text>
           </TouchableOpacity>
-        ))}
+          <TouchableOpacity style={styles.sendBtn} disabled={sending} onPress={() => void onSend()}>
+            <Text style={styles.sendBtnText}>{sending ? "..." : "Send"}</Text>
+          </TouchableOpacity>
+        </View>
       </View>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#0b0d12" },
+  container: { flex: 1, backgroundColor: "#0c0e12" },
   header: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
     paddingVertical: 12,
     borderBottomWidth: 1,
-    borderBottomColor: "#242c3d",
+    borderBottomColor: "#232a38",
   },
-  title: { color: "#e8ecf4", fontSize: 17, fontWeight: "700" },
-  row: { flexDirection: "row", gap: 8, alignItems: "center" },
-  rowBetween: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  wrapRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  badge: { color: "#6aa6ff", fontSize: 12, fontWeight: "600" },
-  badgeWarn: { color: "#f5b942", fontSize: 12, fontWeight: "600" },
-  statusBanner: { color: "#f5b942", paddingHorizontal: 16, paddingTop: 8, fontSize: 12 },
-  body: { flex: 1 },
-  bodyContent: { padding: 14, gap: 12 },
-  card: {
-    backgroundColor: "#121620",
-    borderColor: "#242c3d",
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 14,
-    gap: 10,
+  title: { color: "#eaedf5", fontSize: 15, fontWeight: "600", flex: 1, textAlign: "center", marginHorizontal: 8 },
+  headerBtn: { color: "#6aa6ff", fontSize: 13, fontWeight: "600" },
+  drawer: {
+    backgroundColor: "#101319",
+    borderBottomWidth: 1,
+    borderBottomColor: "#232a38",
+    padding: 12,
+    gap: 8,
   },
-  subCard: {
-    backgroundColor: "#181e2b",
-    borderColor: "#242c3d",
-    borderWidth: 1,
-    borderRadius: 8,
-    padding: 10,
-    gap: 6,
+  sessionRow: { flexDirection: "row", alignItems: "center", padding: 8, borderRadius: 8 },
+  sessionActive: { backgroundColor: "rgba(106,166,255,0.14)" },
+  sessionText: { color: "#eaedf5", fontSize: 13.5 },
+  messages: { flex: 1 },
+  bubble: { padding: 11, borderRadius: 12, maxWidth: "88%", borderWidth: 1, borderColor: "#232a38" },
+  userBubble: { alignSelf: "flex-end", backgroundColor: "rgba(106,166,255,0.16)", borderColor: "#6aa6ff" },
+  botBubble: { alignSelf: "flex-start", backgroundColor: "#151922", padding: 11, borderRadius: 12 },
+  msgText: { color: "#eaedf5", fontSize: 14, lineHeight: 20 },
+  muted: { color: "#848fa4", fontSize: 12 },
+  error: { color: "#f46868", paddingHorizontal: 14, paddingTop: 6, fontSize: 12 },
+  composer: {
+    padding: 12,
+    borderTopWidth: 1,
+    borderTopColor: "#232a38",
+    backgroundColor: "#101319",
+    gap: 8,
   },
-  cardTitle: { color: "#8b95aa", fontSize: 12, fontWeight: "700", textTransform: "uppercase" },
-  btn: {
-    backgroundColor: "#181e2b",
-    borderColor: "#242c3d",
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  btnText: { color: "#e8ecf4", fontSize: 13 },
-  primaryBtn: {
-    backgroundColor: "rgba(106,166,255,0.2)",
-    borderColor: "#6aa6ff",
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    alignItems: "center",
-  },
-  primaryBtnText: { color: "#e8ecf4", fontWeight: "600", fontSize: 13 },
+  composerBar: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   input: {
-    backgroundColor: "#0b0d12",
-    borderColor: "#242c3d",
+    backgroundColor: "#0c0e12",
+    borderColor: "#232a38",
     borderWidth: 1,
-    borderRadius: 8,
+    borderRadius: 10,
     paddingHorizontal: 12,
-    paddingVertical: 10,
-    color: "#e8ecf4",
+    paddingVertical: 9,
+    color: "#eaedf5",
     fontSize: 14,
   },
-  alertText: { color: "#f5b942", fontSize: 13, lineHeight: 19 },
-  msg: { padding: 10, borderRadius: 10, borderWidth: 1, borderColor: "#242c3d" },
-  msgUser: { backgroundColor: "rgba(106,166,255,0.16)", borderColor: "#6aa6ff" },
-  msgBot: { backgroundColor: "#181e2b" },
-  msgText: { color: "#e8ecf4", fontSize: 13.5 },
-  muted: { color: "#8b95aa", fontSize: 12 },
-  tabBar: {
-    flexDirection: "row",
-    borderTopWidth: 1,
-    borderTopColor: "#242c3d",
-    backgroundColor: "#121620",
-    paddingVertical: 10,
+  pill: {
+    borderColor: "#232a38",
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
   },
-  tabBtn: { flex: 1, alignItems: "center" },
-  tabText: { color: "#8b95aa", fontSize: 12, textTransform: "capitalize" },
-  tabTextActive: { color: "#6aa6ff", fontWeight: "700" },
+  sendBtn: {
+    backgroundColor: "#6aa6ff",
+    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+  },
+  sendBtnText: { color: "#09101d", fontWeight: "700", fontSize: 13 },
 });

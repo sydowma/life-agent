@@ -207,6 +207,19 @@ export class RuntimeStore {
     };
   }
 
+  public renameThread(id: string, title: string): Thread | null {
+    const existing = this.getThread(id);
+    if (!existing) return null;
+    const ts = nowIso();
+    this.db.prepare("UPDATE threads SET title = ?, updated_at = ? WHERE id = ?").run(title.trim(), ts, id);
+    return { ...existing, title: title.trim(), updatedAt: ts };
+  }
+
+  public deleteThread(id: string): boolean {
+    const res = this.db.prepare("DELETE FROM threads WHERE id = ?").run(id);
+    return Number(res.changes) > 0;
+  }
+
   public appendEvent(eventBody: ServerEventBody): ServerEvent {
     const ts = nowIso();
     const res = this.db
