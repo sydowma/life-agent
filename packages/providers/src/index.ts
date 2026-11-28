@@ -5,22 +5,44 @@ import path from "node:path";
 
 export type ProviderSpeed = "fast" | "deep";
 
-export interface TranscriptionResult {
-  text: string;
-  provider: string;
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface ChatMessage {
+  role: "user" | "assistant" | "tool";
+  content: string;
+  toolCallId?: string;
+  toolName?: string;
+  toolCalls?: ToolCall[];
 }
 
 export interface CompletionRequest {
   systemPrompt: string;
-  userPrompt: string;
+  messages: ChatMessage[];
+  tools?: ToolDefinition[];
   speed: ProviderSpeed;
   onDelta?: (delta: string) => void;
 }
 
 export interface CompletionResult {
   text: string;
+  toolCalls: ToolCall[];
   provider: string;
   model: string;
+}
+
+export interface TranscriptionResult {
+  text: string;
+  provider: string;
 }
 
 export interface ProviderAdapter {
@@ -57,6 +79,30 @@ function whichBinary(name: string): string | null {
   }
 }
 
+export function extractInlineToolCalls(raw: string): { cleanText: string; toolCalls: ToolCall[] } {
+  const toolCalls: ToolCall[] = [];
+  let idx = 0;
+  const cleanText = raw
+    .replace(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g, (_full, body: string) => {
+      try {
+        const parsed = JSON.parse(body.trim()) as { name?: string; arguments?: Record<string, unknown> };
+        if (parsed.name) {
+          idx += 1;
+          toolCalls.push({
+            id: `cli_tc_${idx}`,
+            name: parsed.name,
+            arguments: parsed.arguments && typeof parsed.arguments === "object" ? parsed.arguments : {},
+          });
+        }
+      } catch {
+        // ignore malformed block
+      }
+      return "";
+    })
+    .trim();
+  return { cleanText, toolCalls };
+}
+
 export class TwoSpeedProviderRouter implements ProviderAdapter {
   public readonly name = "two-speed-router";
   private readonly openaiKey: string | null;
@@ -84,7 +130,7 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
   public activeBackendSummary(): string {
     if (this.openaiKey) return `openai-compat (${this.openaiFastModel} / ${this.openaiDeepModel})`;
     if (this.anthropicKey) return `anthropic (${this.anthropicFastModel} / ${this.anthropicDeepModel})`;
-    if (this.claudeBin) return "claude-cli (local fallback)";
+    if (this.claudeBin) return "claude-cli (local)";
     return "offline-deterministic";
   }
 
@@ -101,63 +147,114 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
       return this.callClaudeCli(req);
     }
     const fallback =
-      "当前未配置在线 LLM Key（且未检测到本地 claude CLI），已按确定性模式运行。请在 .env 或 macOS Keychain 配置 LIFE_AGENT_OPENAI_API_KEY / LIFE_AGENT_ANTHROPIC_API_KEY。";
+      "当前未配置在线 LLM Key（且未检测到本地 claude CLI）。请在 `.env` 或 macOS Keychain 配置 `LIFE_AGENT_OPENAI_API_KEY` / `LIFE_AGENT_ANTHROPIC_API_KEY`。";
     req.onDelta?.(fallback);
-    return { text: fallback, provider: "offline", model: "deterministic" };
+    return { text: fallback, toolCalls: [], provider: "offline", model: "deterministic" };
   }
 
   private async callOpenAICompat(req: CompletionRequest, model: string): Promise<CompletionResult> {
+    const messages: Array<Record<string, unknown>> = [{ role: "system", content: req.systemPrompt }];
+    for (const m of req.messages) {
+      if (m.role === "tool") {
+        messages.push({ role: "tool", tool_call_id: m.toolCallId ?? "tool_0", content: m.content });
+      } else if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+        messages.push({
+          role: "assistant",
+          content: m.content || null,
+          tool_calls: m.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: "function",
+            function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
+          })),
+        });
+      } else {
+        messages.push({ role: m.role, content: m.content });
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      model,
+      temperature: 0.3,
+      messages,
+    };
+    if (req.tools && req.tools.length > 0) {
+      body.tools = req.tools.map((t) => ({
+        type: "function",
+        function: { name: t.name, description: t.description, parameters: t.parameters },
+      }));
+    }
+
     const res = await fetch(`${this.openaiBaseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${this.openaiKey}`,
       },
-      body: JSON.stringify({
-        model,
-        temperature: 0.3,
-        stream: true,
-        messages: [
-          { role: "system", content: req.systemPrompt },
-          { role: "user", content: req.userPrompt },
-        ],
-      }),
+      body: JSON.stringify(body),
     });
-    if (!res.ok || !res.body) {
+    if (!res.ok) {
       throw new Error(`OpenAI-compatible request failed (${res.status}): ${await res.text()}`);
     }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let full = "";
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const data = trimmed.slice(5).trim();
-        if (data === "[DONE]") continue;
-        try {
-          const parsed = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string } }> };
-          const delta = parsed.choices?.[0]?.delta?.content ?? "";
-          if (delta) {
-            full += delta;
-            req.onDelta?.(delta);
-          }
-        } catch {
-          // ignore keepalive chunks
-        }
+    const data = (await res.json()) as {
+      choices?: Array<{
+        message?: {
+          content?: string | null;
+          tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+        };
+      }>;
+    };
+    const msg = data.choices?.[0]?.message;
+    const text = (msg?.content ?? "").trim();
+    const toolCalls: ToolCall[] = [];
+    for (const tc of msg?.tool_calls ?? []) {
+      const name = tc.function?.name;
+      if (!name) continue;
+      let args: Record<string, unknown> = {};
+      try {
+        args = tc.function?.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
+      } catch {
+        args = {};
       }
+      toolCalls.push({ id: tc.id || `oa_${toolCalls.length + 1}`, name, arguments: args });
     }
-    return { text: full.trim(), provider: "openai-compat", model };
+    if (text && toolCalls.length === 0) req.onDelta?.(text);
+    return { text, toolCalls, provider: "openai-compat", model };
   }
 
   private async callAnthropic(req: CompletionRequest, model: string): Promise<CompletionResult> {
+    const messages: Array<Record<string, unknown>> = [];
+    for (const m of req.messages) {
+      if (m.role === "tool") {
+        messages.push({
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: m.toolCallId ?? "tool_0", content: m.content }],
+        });
+      } else if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+        const blocks: Array<Record<string, unknown>> = [];
+        if (m.content) blocks.push({ type: "text", text: m.content });
+        for (const tc of m.toolCalls) {
+          blocks.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.arguments });
+        }
+        messages.push({ role: "assistant", content: blocks });
+      } else {
+        messages.push({ role: m.role, content: m.content });
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      model,
+      max_tokens: 1800,
+      system: req.systemPrompt,
+      messages,
+    };
+    if (req.tools && req.tools.length > 0) {
+      body.tools = req.tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.parameters,
+      }));
+    }
+
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
@@ -165,28 +262,62 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
         "x-api-key": this.anthropicKey ?? "",
         "anthropic-version": "2023-06-01",
       },
-      body: JSON.stringify({
-        model,
-        max_tokens: 1600,
-        system: req.systemPrompt,
-        messages: [{ role: "user", content: req.userPrompt }],
-      }),
+      body: JSON.stringify(body),
     });
     if (!res.ok) {
       throw new Error(`Anthropic request failed (${res.status}): ${await res.text()}`);
     }
-    const payload = (await res.json()) as { content?: Array<{ type: string; text?: string }> };
-    const text = (payload.content ?? [])
-      .filter((c) => c.type === "text")
-      .map((c) => c.text ?? "")
-      .join("\n")
-      .trim();
-    if (text) req.onDelta?.(text);
-    return { text, provider: "anthropic", model };
+    const payload = (await res.json()) as {
+      content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
+    };
+    const textParts: string[] = [];
+    const toolCalls: ToolCall[] = [];
+    for (const block of payload.content ?? []) {
+      if (block.type === "text" && block.text) textParts.push(block.text);
+      if (block.type === "tool_use" && block.name) {
+        toolCalls.push({
+          id: block.id || `ant_${toolCalls.length + 1}`,
+          name: block.name,
+          arguments: block.input ?? {},
+        });
+      }
+    }
+    const text = textParts.join("\n").trim();
+    if (text && toolCalls.length === 0) req.onDelta?.(text);
+    return { text, toolCalls, provider: "anthropic", model };
   }
 
   private async callClaudeCli(req: CompletionRequest): Promise<CompletionResult> {
-    const prompt = `<system>\n${req.systemPrompt}\n</system>\n\n${req.userPrompt}`;
+    const toolProtocol =
+      req.tools && req.tools.length > 0
+        ? [
+            "",
+            "## Available Self-Evolution Tools",
+            "When you need to read live data, search the vault, record a check-in, log a decision, or propose a protected identity file edit, output one or more tool call blocks using EXACTLY this XML tag format (valid JSON inside) and nothing else until results come back:",
+            '<tool_call>{"name":"tool_name","arguments":{...}}</tool_call>',
+            "Only call tools when needed. Once you have the tool results, answer the user directly without extra tool tags.",
+            "",
+            ...req.tools.map(
+              (t) => `- \`${t.name}\`: ${t.description} | schema: ${JSON.stringify(t.parameters)}`,
+            ),
+          ].join("\n")
+        : "";
+
+    const transcript = req.messages
+      .map((m) => {
+        if (m.role === "user") return `[User]\n${m.content}`;
+        if (m.role === "tool") return `[Tool Result: ${m.toolName ?? "tool"}]\n${m.content}`;
+        const tcText =
+          m.toolCalls && m.toolCalls.length > 0
+            ? m.toolCalls
+                .map((tc) => `<tool_call>${JSON.stringify({ name: tc.name, arguments: tc.arguments })}</tool_call>`)
+                .join("\n")
+            : "";
+        return `[Assistant]\n${[m.content, tcText].filter(Boolean).join("\n")}`;
+      })
+      .join("\n\n");
+
+    const prompt = `<system>\n${req.systemPrompt}${toolProtocol}\n</system>\n\n${transcript}\n\n[Assistant]\n`;
     return new Promise((resolve, reject) => {
       const child = spawn(this.claudeBin || "claude", ["-p", prompt, "--output-format", "text"], {
         stdio: ["ignore", "pipe", "pipe"],
@@ -194,9 +325,7 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (chunk: Buffer) => {
-        const s = chunk.toString("utf8");
-        stdout += s;
-        req.onDelta?.(s);
+        stdout += chunk.toString("utf8");
       });
       child.stderr.on("data", (chunk: Buffer) => {
         stderr += chunk.toString("utf8");
@@ -207,7 +336,9 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
           reject(new Error(`claude CLI exited ${code}: ${stderr.trim()}`));
           return;
         }
-        resolve({ text: stdout.trim(), provider: "claude-cli", model: `claude-${req.speed}` });
+        const { cleanText, toolCalls } = extractInlineToolCalls(stdout.trim());
+        if (cleanText && toolCalls.length === 0) req.onDelta?.(cleanText);
+        resolve({ text: cleanText, toolCalls, provider: "claude-cli", model: `claude-${req.speed}` });
       });
     });
   }

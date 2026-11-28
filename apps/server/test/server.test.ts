@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { RuntimeStore, VaultDriver } from "@life-agent/core";
 import type { ServerEvent } from "@life-agent/protocol";
-import type { ProviderAdapter } from "@life-agent/providers";
+import { extractInlineToolCalls, type ChatMessage, type ProviderAdapter } from "@life-agent/providers";
 import { createLifeAgentRuntime } from "../src/app.js";
 
 const tmpDirs: string[] = [];
@@ -15,7 +15,7 @@ const fakeProvider: ProviderAdapter = {
   async complete(req) {
     req.onDelta?.("教练反馈：");
     req.onDelta?.("先推进 O1，别开新坑。");
-    return { text: "教练反馈：先推进 O1，别开新坑。", provider: "fake", model: "fake-fast" };
+    return { text: "教练反馈：先推进 O1，别开新坑。", toolCalls: [], provider: "fake", model: "fake-fast" };
   },
   async transcribeAudio() {
     return { text: "完成 精听 A 语音打卡测试", provider: "fake-whisper" };
@@ -221,6 +221,101 @@ describe("@life-agent/server integration", () => {
       }),
     });
     expect(dup.status).toBe(409);
+    store.close();
+  });
+
+  it("executes multi-step Self-Evolution tool calls and preserves multi-turn session history", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "life-agent-loop-"));
+    tmpDirs.push(root);
+    fs.mkdirSync(path.join(root, "profile"), { recursive: true });
+    fs.mkdirSync(path.join(root, "okr"), { recursive: true });
+    fs.mkdirSync(path.join(root, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(root, "profile/values.md"), "# 价值观\n1. 财务自由\n", "utf8");
+    fs.writeFileSync(path.join(root, "profile/principles.md"), "# 原则\n直接锋利\n", "utf8");
+    fs.writeFileSync(path.join(root, "okr/current.md"), "## O1：香港专才\n- KR1：盖章（进度：0%）\n", "utf8");
+
+    const seenHistoryLengths: number[] = [];
+    const toolCallingProvider: ProviderAdapter = {
+      name: "tool-coach",
+      async complete(req) {
+        seenHistoryLengths.push(req.messages.length);
+        const last = req.messages[req.messages.length - 1] as ChatMessage;
+        if (last.role === "user" && last.content.includes("打卡")) {
+          return {
+            text: "",
+            toolCalls: [
+              {
+                id: "tc_1",
+                name: "record_checkin",
+                arguments: {
+                  mainOutputDone: true,
+                  mainOutputNote: "推进赴港同意书",
+                  englishDone: true,
+                  englishMode: "精听",
+                  rating: "A",
+                },
+              },
+              {
+                id: "tc_2",
+                name: "propose_identity_upgrade",
+                arguments: {
+                  path: "profile/principles.md",
+                  reason: "沉淀晚间先打卡再复盘原则",
+                  proposedContent: "# 原则\n直接锋利\n- 21:30 先打卡再复盘。\n",
+                },
+              },
+            ],
+            provider: "tool-coach",
+            model: "fast",
+          };
+        }
+        return {
+          text: "已为你记录今日打卡，并在对话中附上 `profile/principles.md` 升级 Diff 供你审批。",
+          toolCalls: [],
+          provider: "tool-coach",
+          model: "fast",
+        };
+      },
+    };
+
+    const vault = new VaultDriver(root);
+    const store = new RuntimeStore(path.join(root, ".state"));
+    const { app } = createLifeAgentRuntime({
+      vault,
+      store,
+      provider: toolCallingProvider,
+      enableCalendar: false,
+      gitRepoDirs: [],
+    });
+
+    const r1 = await app.request("/v1/threads/thread_chat/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "帮我打卡：今天推进了赴港同意书、做了精听，评级 A", speed: "fast" }),
+    });
+    expect(r1.status).toBe(200);
+
+    // Verify tool side effects in vault + inline approval card in thread
+    const itemsRes = await app.request("/v1/threads/thread_chat/items");
+    const itemsJson = (await itemsRes.json()) as { items: Array<{ type: string; tool?: string }> };
+    expect(itemsJson.items.some((i) => i.type === "tool_event" && i.tool === "record_checkin")).toBe(true);
+    expect(itemsJson.items.some((i) => i.type === "approval")).toBe(true);
+
+    // Turn 2 must receive prior user + assistant history (length >= 3: turn1 user, turn1 assistant, turn2 user)
+    const r2 = await app.request("/v1/threads/thread_chat/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "下一步呢？", speed: "fast" }),
+    });
+    expect(r2.status).toBe(200);
+    expect(seenHistoryLengths[seenHistoryLengths.length - 1]).toBeGreaterThanOrEqual(3);
+
+    // Verify XML inline tool call parser for local claude CLI fallback
+    const parsed = extractInlineToolCalls(
+      '<tool_call>{"name":"get_mirror_snapshot","arguments":{}}</tool_call>',
+    );
+    expect(parsed.toolCalls).toHaveLength(1);
+    expect(parsed.toolCalls[0].name).toBe("get_mirror_snapshot");
     store.close();
   });
 });

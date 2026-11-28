@@ -25,9 +25,10 @@ import {
   ThreadKindSchema,
   type ServerEvent,
 } from "@life-agent/protocol";
-import { TwoSpeedProviderRouter, type ProviderAdapter } from "@life-agent/providers";
+import { TwoSpeedProviderRouter, type ChatMessage, type ProviderAdapter } from "@life-agent/providers";
 import { collectSensorSnapshot } from "@life-agent/sensors";
 import { z } from "zod";
+import { executeSelfEvolutionTool, SELF_EVOLUTION_TOOLS } from "./tools.js";
 
 export interface ServerDeps {
   vault: VaultDriver;
@@ -166,6 +167,19 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     const thread = store.getThread(threadId);
     if (!thread) throw new Error(`Thread not found: ${threadId}`);
 
+    // Load prior multi-turn conversation history BEFORE appending the new user message
+    const existingItems = store.listThreadItems(threadId, 60);
+    const historyMessages: ChatMessage[] = existingItems
+      .filter((it): it is Extract<typeof it, { type: "message" }> => it.type === "message")
+      .slice(-16)
+      .map((it) => ({ role: it.role, content: it.text }));
+
+    // Auto-title generic sessions from the first user prompt
+    if (historyMessages.length === 0 && /^(Session \d|New Session)/.test(thread.title)) {
+      const autoTitle = input.text.replace(/\s+/g, " ").trim().slice(0, 32);
+      if (autoTitle) store.renameThread(threadId, autoTitle);
+    }
+
     const userCreated = store.appendTurnItem({
       threadId,
       type: "message",
@@ -175,62 +189,113 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     emit(userCreated.event);
 
     const today = formatDateISO(new Date());
-    const citations = store.searchVault(vault, input.text, 5);
-    if (citations.length > 0) {
-      const toolCreated = store.appendTurnItem({
-        threadId,
-        type: "tool_event",
-        tool: "vault_fts5_search",
-        summary: `命中 ${citations.length} 条历史证据`,
-        citations,
-      });
-      emit(toolCreated.event);
-    }
-
     const tier1 = vault.loadTier1Context(5000);
     const dashboard = getDashboard(today);
     const systemPrompt = [
-      "You are the user's Self-Evolution Personal Agent (Direct, Sharp Socratic Coach).",
-      "Your purpose is NOT to flatter or automate busywork — your purpose is to sharpen judgment, expose stated-vs-revealed gaps, and help the user compound.",
-      "Reply concisely in Simplified Chinese unless the user explicitly asks for English.",
-      "Cite concrete vault evidence when relevant. Never fabricate counts.",
+      "You are Mark's Self-Evolution Personal Agent (Direct, Sharp Socratic Coach).",
+      "Your purpose is NOT to flatter or automate external SaaS busywork — your purpose is to sharpen judgment, expose stated-vs-revealed gaps, and help the user compound.",
+      "Reply concisely in Simplified Chinese Markdown unless the user explicitly asks for English.",
+      "Use your tools actively: call `record_checkin` when the user reports progress/habits/rating, `create_decision` when logging a decision, `search_vault`/`read_vault_file` when recalling history, `get_mirror_snapshot` when checking drift, and `propose_identity_upgrade` whenever proposing changes to `profile/*` or `okr/current.md`.",
+      "Never fabricate streaks, counts, or file edits — execute the tool first, then answer concisely with evidence.",
       `Today: ${today} (${dashboard.weekday})`,
       `Habits(7d): MainOutput=${dashboard.habits.mainOutputDoneDays}/7 (streak ${dashboard.habits.mainOutputStreak}), English=${dashboard.habits.englishDoneDays}/7 (streak ${dashboard.habits.englishStreak})`,
       `Due Decisions: ${dashboard.dueDecisions.map((d) => d.title).join(", ") || "none"}`,
       `Git Activity(7d): ${dashboard.sensors.gitActivity7d.map((g) => `${g.repo}:${g.commits}`).join(", ") || "none"}`,
+      `Active Anomalies: ${dashboard.anomalies.map((a) => a.message).join(" | ") || "none"}`,
       "",
       "## Tier 1 Identity OS",
       tier1,
     ].join("\n");
 
-    const evidenceBlock =
-      citations.length > 0
-        ? `\n\n## Retrieved Vault Evidence\n${citations.map((c) => `[${c.path}:${c.line}] ${c.snippet}`).join("\n")}`
-        : "";
-
+    const conversation: ChatMessage[] = [...historyMessages, { role: "user", content: input.text }];
     const runId = `run_${crypto.randomBytes(5).toString("hex")}`;
-    const completion = await provider.complete({
-      systemPrompt,
-      userPrompt: `${input.text}${evidenceBlock}`,
-      speed: input.speed,
-      onDelta: (delta) => {
-        emit({ seq: 0, event: "run.delta", threadId, runId, delta });
-      },
-    });
+    let finalText = "";
+    let lastProvider: string = provider.name;
+    let lastModel: string = input.speed;
+    const maxSteps = 5;
+
+    for (let step = 0; step < maxSteps; step += 1) {
+      const completion = await provider.complete({
+        systemPrompt,
+        messages: conversation,
+        tools: SELF_EVOLUTION_TOOLS,
+        speed: input.speed,
+        onDelta: (delta) => {
+          emit({ seq: 0, event: "run.delta", threadId, runId, delta });
+        },
+      });
+      lastProvider = completion.provider;
+      lastModel = completion.model;
+
+      if (!completion.toolCalls || completion.toolCalls.length === 0) {
+        finalText = completion.text;
+        break;
+      }
+
+      conversation.push({
+        role: "assistant",
+        content: completion.text,
+        toolCalls: completion.toolCalls,
+      });
+
+      for (const tc of completion.toolCalls) {
+        let toolOutput: unknown;
+        try {
+          const execRes = executeSelfEvolutionTool(tc, {
+            threadId,
+            vault,
+            store,
+            getDashboard,
+            emit,
+          });
+          toolOutput = execRes.output;
+          const toolItem = store.appendTurnItem({
+            threadId,
+            type: "tool_event",
+            tool: tc.name,
+            summary: execRes.summary,
+            citations: execRes.citations,
+          });
+          emit(toolItem.event);
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          toolOutput = { error: errMsg };
+          const toolItem = store.appendTurnItem({
+            threadId,
+            type: "tool_event",
+            tool: tc.name,
+            summary: `Tool error: ${errMsg}`,
+            citations: [],
+          });
+          emit(toolItem.event);
+        }
+
+        conversation.push({
+          role: "tool",
+          toolCallId: tc.id,
+          toolName: tc.name,
+          content: JSON.stringify(toolOutput),
+        });
+      }
+    }
+
+    if (!finalText) {
+      finalText = "已完成工具调用（请查看上方工具记录）。";
+    }
 
     const assistantCreated = store.appendTurnItem({
       threadId,
       type: "message",
       role: "assistant",
-      text: completion.text,
+      text: finalText,
     });
     emit(assistantCreated.event);
 
     const result = {
       userItem: userCreated.item,
       assistantItem: assistantCreated.item,
-      provider: completion.provider,
-      model: completion.model,
+      provider: lastProvider,
+      model: lastModel,
     };
     if (input.clientRequestId) store.saveIdempotent(input.clientRequestId, result);
     return result;
@@ -367,7 +432,12 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       const tier1 = vault.loadTier1Context(4000);
       const res = await provider.complete({
         systemPrompt: `You are Mark's sharp Decision Coach. Challenge this decision against his Values & Principles in 3 concise Chinese bullets (blind spot, opportunity cost, falsification test).\n\n${tier1}`,
-        userPrompt: `决策：${decision.title}\n论点：${decision.thesis}\n预期：${decision.expectedOutcome}\n风险：${decision.keyRisk}`,
+        messages: [
+          {
+            role: "user",
+            content: `决策：${decision.title}\n论点：${decision.thesis}\n预期：${decision.expectedOutcome}\n风险：${decision.keyRisk}`,
+          },
+        ],
         speed: "fast",
       });
       coachChallenge = res.text;

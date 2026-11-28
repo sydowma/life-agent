@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import type { Thread, TurnItem } from "@life-agent/protocol";
 import { api, connectEventStream } from "./api";
 
@@ -322,14 +324,25 @@ export function App() {
               if (item.type === "message") {
                 return (
                   <div key={item.id} className={`msg-row ${item.role}`}>
-                    <div className={`bubble ${item.role}`}>{item.text}</div>
+                    <div className={`bubble ${item.role}`}>
+                      {item.role === "assistant" ? (
+                        <div className="md">
+                          <Markdown remarkPlugins={[remarkGfm]}>{item.text}</Markdown>
+                        </div>
+                      ) : (
+                        item.text
+                      )}
+                    </div>
                   </div>
                 );
               }
               if (item.type === "tool_event") {
                 return (
                   <div key={item.id} className="tool-pill">
-                    {item.summary} · {item.citations.map((c) => `${c.path}:${c.line}`).join(", ")}
+                    ⚡ <strong>{item.tool}</strong> — {item.summary}
+                    {item.citations.length > 0 && (
+                      <span> · {item.citations.map((c) => `${c.path}:${c.line}`).join(", ")}</span>
+                    )}
                   </div>
                 );
               }
@@ -375,7 +388,11 @@ export function App() {
 
             {streamDelta && (
               <div className="msg-row assistant">
-                <div className="bubble assistant">{streamDelta}</div>
+                <div className="bubble assistant">
+                  <div className="md">
+                    <Markdown remarkPlugins={[remarkGfm]}>{streamDelta}</Markdown>
+                  </div>
+                </div>
               </div>
             )}
 
