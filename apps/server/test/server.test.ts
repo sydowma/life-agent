@@ -1,0 +1,134 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { RuntimeStore, VaultDriver } from "@life-agent/core";
+import type { ServerEvent } from "@life-agent/protocol";
+import type { ProviderAdapter } from "@life-agent/providers";
+import { createLifeAgentRuntime } from "../src/app.js";
+
+const tmpDirs: string[] = [];
+
+const fakeProvider: ProviderAdapter = {
+  name: "fake-coach",
+  async complete(req) {
+    req.onDelta?.("教练反馈：");
+    req.onDelta?.("先推进 O1，别开新坑。");
+    return { text: "教练反馈：先推进 O1，别开新坑。", provider: "fake", model: "fake-fast" };
+  },
+};
+
+function setupServer() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "life-agent-srv-"));
+  tmpDirs.push(root);
+  fs.mkdirSync(path.join(root, "profile"), { recursive: true });
+  fs.mkdirSync(path.join(root, "okr"), { recursive: true });
+  fs.mkdirSync(path.join(root, "memory"), { recursive: true });
+  fs.writeFileSync(path.join(root, "profile/values.md"), "# 价值观\n1. 财务自由\n", "utf8");
+  fs.writeFileSync(path.join(root, "profile/principles.md"), "# 原则\n直接锋利\n", "utf8");
+  fs.writeFileSync(path.join(root, "okr/current.md"), "## O1：香港专才\n- KR1：盖章（进度：0%）\n", "utf8");
+  execFileSync("git", ["-C", root, "init"], { stdio: "ignore" });
+  execFileSync("git", ["-C", root, "config", "user.email", "test@example.com"], { stdio: "ignore" });
+  execFileSync("git", ["-C", root, "config", "user.name", "Test"], { stdio: "ignore" });
+  execFileSync("git", ["-C", root, "add", "profile/values.md", "profile/principles.md", "okr/current.md"], {
+    stdio: "ignore",
+  });
+  execFileSync("git", ["-C", root, "commit", "-m", "init"], { stdio: "ignore" });
+
+  const vault = new VaultDriver(root);
+  const store = new RuntimeStore(path.join(root, ".state"));
+  const events: ServerEvent[] = [];
+  const runtime = createLifeAgentRuntime({
+    vault,
+    store,
+    provider: fakeProvider,
+    enableCalendar: false,
+    gitRepoDirs: [root],
+    broadcast: (ev) => events.push(ev),
+  });
+  return { ...runtime, vault, store, events };
+}
+
+afterEach(() => {
+  while (tmpDirs.length > 0) {
+    const dir = tmpDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("@life-agent/server integration", () => {
+  it("handles dashboard, idempotent checkin, streaming chat, decision review -> approval -> commit", async () => {
+    const { app, store, events, runEvolutionTick } = setupServer();
+
+    const health = await app.request("/v1/health");
+    expect(health.status).toBe(200);
+
+    // 1. Idempotent 1-tap check-in
+    const c1 = await app.request("/v1/checkin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "main_done", clientRequestId: "req-1" }),
+    });
+    expect(c1.status).toBe(200);
+    const c1Json = (await c1.json()) as { checkin: { mainOutputDone: boolean } };
+    expect(c1Json.checkin.mainOutputDone).toBe(true);
+
+    // 2. Streaming chat emits run.delta + item.created
+    const chatRes = await app.request("/v1/threads/thread_chat/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "今天该先干嘛？", speed: "fast" }),
+    });
+    expect(chatRes.status).toBe(200);
+    expect(events.some((e) => e.event === "run.delta")).toBe(true);
+    expect(events.some((e) => e.event === "item.created")).toBe(true);
+
+    // 3. Create decision -> review with principle upgrade -> approve diff
+    const decRes = await app.request("/v1/decisions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: "先收口再开新坑",
+        thesis: "聚焦主线提高完成率",
+        expectedOutcome: "两周内完成 O1 盖章",
+        keyRisk: "分心造工具",
+        reviewInDays: 7,
+        challengeWithCoach: true,
+      }),
+    });
+    expect(decRes.status).toBe(201);
+    const { decision } = (await decRes.json()) as { decision: { id: string } };
+
+    const revRes = await app.request(`/v1/decisions/${decision.id}/review`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        outcome: "聚焦确实更快",
+        lesson: "每次只保留 1 个 Main Output",
+        proposePrincipleUpgrade: true,
+      }),
+    });
+    expect(revRes.status).toBe(200);
+    const { approval } = (await revRes.json()) as { approval: { id: string } };
+    expect(approval.id).toBeTruthy();
+
+    const aprRes = await app.request(`/v1/approvals/${approval.id}/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision: "approve" }),
+    });
+    expect(aprRes.status).toBe(200);
+    const resolved = (await aprRes.json()) as { approval: { status: string; commitSha: string } };
+    expect(resolved.approval.status).toBe("approved");
+    expect(resolved.approval.commitSha).toBeTruthy();
+
+    // 4. Catch-up scheduler idempotency
+    const t1 = await runEvolutionTick(new Date("2026-11-29T09:15:00"));
+    expect(t1.actions).toContain("morning");
+    const t2 = await runEvolutionTick(new Date("2026-11-29T09:45:00"));
+    expect(t2.actions).toEqual([]);
+
+    store.close();
+  });
+});
