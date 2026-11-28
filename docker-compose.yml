@@ -1,0 +1,22 @@
+services:
+  life-agent:
+    build: .
+    container_name: life-agent-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    env_file:
+      - .env
+    environment:
+      VAULT_PATH: /vault
+      LIFE_AGENT_DATA_DIR: /data
+      LIFE_AGENT_HOST: 0.0.0.0
+      LIFE_AGENT_PORT: 8787
+    volumes:
+      # Mount your private Markdown + Git vault here
+      - ${VAULT_PATH:-./sample-vault}:/vault
+      # Persistent SQLite runtime state (threads, FTS5 index, approvals, scheduler)
+      - life_agent_data:/data
+
+volumes:
+  life_agent_data:

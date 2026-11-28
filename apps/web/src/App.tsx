@@ -63,21 +63,29 @@ export function App() {
   const [pairing, setPairing] = useState<{ code: string; serverUrl: string; pairingUri: string; expiresAt: string } | null>(
     null,
   );
+  const [needsOnboarding, setNeedsOnboarding] = useState(false);
+  const [obValues, setObValues] = useState("Financial freedom & compounding\nHealth & energy\nHonesty with reality");
+  const [obVision, setObVision] = useState("");
+  const [obAnti, setObAnti] = useState("Building tools while core goals stall");
+  const [obOkrs, setObOkrs] = useState("Ship core milestone\nDaily skill compounding");
+  const [obHabits, setObHabits] = useState("Daily Main Output\nCore Skill Practice");
   const chatInputRef = React.useRef<HTMLInputElement | null>(null);
 
   const refreshCore = async () => {
-    const [h, d, t, decs, aprs] = await Promise.all([
+    const [h, d, t, decs, aprs, ob] = await Promise.all([
       api.health(),
       api.dashboard(),
       api.threads(),
       api.decisions(),
       api.approvals(),
+      api.onboardingStatus(),
     ]);
     setProviderLabel(h.provider);
     setDashboard(d);
     setThreads(t.threads);
     setDecisions(decs.decisions);
     setApprovals(aprs.approvals);
+    setNeedsOnboarding(ob.needsOnboarding);
   };
 
   useEffect(() => {
@@ -189,6 +197,19 @@ export function App() {
     setKbResults(res.citations);
   };
 
+  const handleOnboardingSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await api.onboardingBootstrap({
+      topValues: obValues.split("\n").map((s) => s.trim()).filter(Boolean),
+      threeYearVision: obVision.trim() || "Build compounding career, capital, and skills.",
+      antiIdentity: obAnti.trim() || "Busy without real output.",
+      quarterlyObjectives: obOkrs.split("\n").map((s) => s.trim()).filter(Boolean),
+      dailyHabits: obHabits.split("\n").map((s) => s.trim()).filter(Boolean),
+      coachStyle: "direct_sharp",
+    });
+    await refreshCore();
+  };
+
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
 
   return (
@@ -234,6 +255,28 @@ export function App() {
       </aside>
 
       <main className="main">
+        {needsOnboarding && (
+          <form className="card" onSubmit={handleOnboardingSubmit}>
+            <div className="card-title">
+              <span>Welcome · Bootstrap Your Identity OS (Empty Vault Detected)</span>
+              <span className="pill warn">2-min Setup</span>
+            </div>
+            <div className="grid-2">
+              <textarea className="textarea" rows={3} value={obValues} onChange={(e) => setObValues(e.target.value)} placeholder="Core values (one per line)" />
+              <textarea className="textarea" rows={3} value={obOkrs} onChange={(e) => setObOkrs(e.target.value)} placeholder="Quarterly OKRs (one per line)" />
+            </div>
+            <input className="input" value={obVision} onChange={(e) => setObVision(e.target.value)} placeholder="3-year identity vision (who do you want to become?)" />
+            <div className="grid-2">
+              <input className="input" value={obAnti} onChange={(e) => setObAnti(e.target.value)} placeholder="Anti-identity (what failure mode must the Coach call out?)" />
+              <input className="input" value={obHabits} onChange={(e) => setObHabits(e.target.value)} placeholder="Core habits (one per line)" />
+            </div>
+            <div className="btn-row">
+              <button className="btn primary" type="submit">
+                Generate Identity OS Markdown Files
+              </button>
+            </div>
+          </form>
+        )}
         {tab === "mirror" && dashboard && (
           <>
             <div className="card">

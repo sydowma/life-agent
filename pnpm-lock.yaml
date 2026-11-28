@@ -21,6 +21,12 @@ importers:
         specifier: ^3.2.4
         version: 3.2.7(@types/node@24.19.4)(lightningcss@1.27.0)(terser@5.51.4)(tsx@4.23.15)
 
+  adapters/telegram:
+    dependencies:
+      '@life-agent/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+
   apps/desktop:
     dependencies:
       ws:

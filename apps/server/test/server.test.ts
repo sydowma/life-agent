@@ -161,4 +161,49 @@ describe("@life-agent/server integration", () => {
 
     store.close();
   });
+
+  it("bootstraps an empty vault via onboarding wizard and blocks unintended overwrite", async () => {
+    const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "life-agent-empty-"));
+    tmpDirs.push(emptyRoot);
+    const vault = new VaultDriver(emptyRoot);
+    const store = new RuntimeStore(path.join(emptyRoot, ".state"));
+    const { app } = createLifeAgentRuntime({ vault, store, provider: fakeProvider, enableCalendar: false, gitRepoDirs: [] });
+
+    const st1 = await app.request("/v1/onboarding/status");
+    const st1Json = (await st1.json()) as { needsOnboarding: boolean };
+    expect(st1Json.needsOnboarding).toBe(true);
+
+    const boot = await app.request("/v1/onboarding/bootstrap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        topValues: ["Financial compounding", "Health"],
+        threeYearVision: "Global tech builder with compounding systems",
+        antiIdentity: "Building tools while core goals stall",
+        quarterlyObjectives: ["Ship MVP", "Daily English"],
+        dailyHabits: ["Main Output", "English"],
+        coachStyle: "direct_sharp",
+      }),
+    });
+    expect(boot.status).toBe(201);
+
+    const st2 = await app.request("/v1/onboarding/status");
+    const st2Json = (await st2.json()) as { needsOnboarding: boolean };
+    expect(st2Json.needsOnboarding).toBe(false);
+
+    // Second call without overwrite=true is refused (409)
+    const dup = await app.request("/v1/onboarding/bootstrap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        topValues: ["Other"],
+        threeYearVision: "Other vision",
+        antiIdentity: "Other anti",
+        quarterlyObjectives: ["Other"],
+        dailyHabits: ["Other"],
+      }),
+    });
+    expect(dup.status).toBe(409);
+    store.close();
+  });
 });

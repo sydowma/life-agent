@@ -478,6 +478,81 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     return c.json(res);
   });
 
+  // Empty-vault onboarding interview (M6 open-source release)
+  app.get("/v1/onboarding/status", (c) => {
+    const required = ["profile/values.md", "profile/goals.md", "profile/principles.md", "okr/current.md"];
+    const missing = required.filter((p) => {
+      const content = vault.readFileSafe(p).trim();
+      return !content || content.includes("<!-- 例如");
+    });
+    return c.json({
+      needsOnboarding: missing.length > 0,
+      missingFiles: missing,
+      vaultPath: vault.root,
+    });
+  });
+
+  app.post("/v1/onboarding/bootstrap", async (c) => {
+    const body = z
+      .object({
+        topValues: z.array(z.string().min(1)).min(1).max(6),
+        threeYearVision: z.string().min(4).max(2000),
+        antiIdentity: z.string().min(4).max(2000),
+        quarterlyObjectives: z.array(z.string().min(1)).min(1).max(4),
+        dailyHabits: z.array(z.string().min(1)).min(1).max(5),
+        coachStyle: z.enum(["direct_sharp", "calm_analytical", "tough_coach"]).default("direct_sharp"),
+        overwrite: z.boolean().default(false),
+      })
+      .parse(await c.req.json());
+
+    const existingValues = vault.readFileSafe("profile/values.md").trim();
+    if (existingValues && !existingValues.includes("<!-- 例如") && !body.overwrite) {
+      return c.json({ error: "vault_already_initialized", hint: "Pass overwrite=true to replace existing Tier 1 files." }, 409);
+    }
+
+    const today = formatDateISO(new Date());
+    const styleDesc =
+      body.coachStyle === "direct_sharp"
+        ? "Direct, Sharp Coach — zero fluff, call out drift and excuses with concrete evidence."
+        : body.coachStyle === "tough_coach"
+          ? "Strict accountability coach — challenge broken streaks and stalls immediately."
+          : "Calm analytical partner — present objective gaps and clear trade-offs.";
+
+    const filesToWrite: Array<[string, string]> = [
+      [
+        "profile/values.md",
+        `# Values\n\n_Updated: ${today}_\n\n## Core Priority Order\n\n${body.topValues.map((v, i) => `${i + 1}. **${v}**`).join("\n")}\n`,
+      ],
+      [
+        "profile/goals.md",
+        `# 3-Year Identity & Goals\n\n_Updated: ${today}_\n\n## 3-Year Vision\n\n${body.threeYearVision.trim()}\n\n## Anti-Identity (Refuse to Become)\n\n${body.antiIdentity.trim()}\n`,
+      ],
+      [
+        "profile/principles.md",
+        `# Operating Principles (For the Agent)\n\n_Updated: ${today}_\n\n## Coach Style\n\n- ${styleDesc}\n\n## Guardrails\n\n- Count with scripts, judge with models.\n- Never silently mutate core identity files; propose changes via DiffApprovalCard.\n`,
+      ],
+      [
+        "okr/current.md",
+        `# Current Quarter OKR\n\n_Updated: ${today}_\n\n${body.quarterlyObjectives.map((o, i) => `## O${i + 1}：${o}\n\n- **KR1**：定义可验证完成标准（进度：0%）\n`).join("\n")}\n## 周度进度追踪\n\n| 周次 | ${body.quarterlyObjectives.map((_, i) => `O${i + 1}`).join(" | ")} | 备注 |\n|---|${body.quarterlyObjectives.map(() => "---").join("|")}|---|\n| ${isoWeekId(today)} | ${body.quarterlyObjectives.map(() => "0%").join(" | ")} | 初始化 |\n`,
+      ],
+      [
+        "habits/daily.md",
+        `# Daily Habits\n\n_Updated: ${today}_\n\n${body.dailyHabits.map((h) => `- [ ] ${h}`).join("\n")}\n`,
+      ],
+    ];
+
+    const written: string[] = [];
+    for (const [rel, content] of filesToWrite) {
+      const target = vault.assertApprovableTarget(rel);
+      fs.mkdirSync(path.dirname(target.abs), { recursive: true });
+      fs.writeFileSync(target.abs, content, "utf8");
+      written.push(target.rel);
+    }
+    vault.ensureDailyFile(today);
+    const commitSha = vault.commitExplicitPaths(written, "chore: bootstrap Identity OS via Life Agent onboarding");
+    return c.json({ ok: true, written, commitSha }, 201);
+  });
+
   // Voice transcription (Whisper STT) with optional auto-filing into daily log or thread
   app.post("/v1/voice/transcribe", async (c) => {
     const body = z

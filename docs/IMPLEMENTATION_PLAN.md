@@ -69,14 +69,15 @@ _Thesis: An open-source, local-first **Self-Evolution Personal Agent** (Client +
 - [ ] On-device microphone recording (`expo-av`), native APNs push credentials, and Apple HealthKit bridge *(next native polish iteration)*
 - **Exit Gate:** `pnpm --filter @life-agent/mobile build` typechecks cleanly and offline queue tests pass.
 
-### M6 — Open-Source Release Polish
-- [ ] Empty-vault interactive onboarding interview wizard
-- [ ] Docker Compose for VPS deployment
-- [ ] Optional Telegram thin adapter plugin
-- [ ] Public README, demo screenshots, and clean initial open-source release tag
+### M6 — Open-Source Release Polish ✅
+- [x] Empty-vault interactive onboarding interview wizard (`GET /v1/onboarding/status`, `POST /v1/onboarding/bootstrap`, auto-shown Web setup card, Vitest coverage)
+- [x] Multi-stage `Dockerfile` + `docker-compose.yml` for self-hosted VPS deployment
+- [x] Optional thin Telegram adapter plugin (`adapters/telegram`)
+- [x] Public-ready `README.md` covering Local, Electron, Expo Mobile, Docker, and Security
 
 ---
 
 ## Change Log
 - **2026-11-28:** Initialized plan and completed M1 (`protocol`, `core`), M2 (`sensors`, `providers`, `server`), and M3 (`apps/web` Mirror Dashboard + Socratic Chat + Decisions + Approvals + Vault PWA). All builds & tests passing.
 - **2026-11-28:** Completed M4 (`apps/desktop` Electron shell + tray + `Cmd+Shift+L` + native notifications + Mobile Pairing UI), Whisper STT endpoint, and M5 (`apps/mobile` Expo iOS/Android app + idempotent offline queue).
+- **2026-11-28:** Completed M6 (empty-vault onboarding wizard, `Dockerfile` + `docker-compose.yml`, thin `adapters/telegram` plugin, public `README.md`, and live browser verification).

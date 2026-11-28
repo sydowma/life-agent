@@ -75,6 +75,20 @@ export const api = {
     req<{ code: string; serverUrl: string; pairingUri: string; expiresAt: string }>("/v1/pairing/create", {
       method: "POST",
     }),
+  onboardingStatus: () =>
+    req<{ needsOnboarding: boolean; missingFiles: string[]; vaultPath: string }>("/v1/onboarding/status"),
+  onboardingBootstrap: (payload: {
+    topValues: string[];
+    threeYearVision: string;
+    antiIdentity: string;
+    quarterlyObjectives: string[];
+    dailyHabits: string[];
+    coachStyle: "direct_sharp" | "calm_analytical" | "tough_coach";
+  }) =>
+    req<{ ok: boolean; written: string[]; commitSha: string | null }>("/v1/onboarding/bootstrap", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function connectEventStream(onEvent: (ev: ServerEvent) => void): () => void {
