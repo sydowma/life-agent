@@ -6,7 +6,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "dev": "tsc -p tsconfig.json && electron dist/main.js"
+    "dev": "tsc -p tsconfig.json && env -u ELECTRON_RUN_AS_NODE electron dist/main.js"
   },
   "dependencies": {
     "ws": "^8.18.2"
