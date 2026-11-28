@@ -24,6 +24,17 @@ button, input, textarea { font: inherit; color: inherit; }
   height: 100%;
   overflow: hidden;
 }
+.app.desktop-shell .sidebar-top {
+  padding-top: 38px;
+  -webkit-app-region: drag;
+}
+.app.desktop-shell .chat-header {
+  -webkit-app-region: drag;
+}
+.app.desktop-shell button,
+.app.desktop-shell input {
+  -webkit-app-region: no-drag;
+}
 
 /* Left Sidebar: Pure Session Management */
 .sidebar {

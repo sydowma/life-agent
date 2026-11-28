@@ -96,11 +96,7 @@ function setupTray(): void {
   tray.setToolTip("Life Agent — Self-Evolution OS");
   tray.setContextMenu(
     Menu.buildFromTemplate([
-      { label: "Open Mirror Dashboard", click: () => showWindow("mirror") },
-      { label: "Quick Capture (Cmd+Shift+L)", click: () => showWindow("coach", true) },
-      { label: "Decision Guard", click: () => showWindow("decisions") },
-      { label: "Diff Approvals", click: () => showWindow("approvals") },
-      { label: "Pair Mobile (QR)", click: () => showWindow("pair") },
+      { label: "Open Life Agent (Cmd+Shift+L)", click: () => showWindow("coach", true) },
       { type: "separator" },
       {
         label: "Quit Life Agent",
@@ -129,6 +125,11 @@ function connectNativeNotifications(): void {
             new Notification({ title: "Life Agent · 晨间聚焦", body: "设定今日唯一 Main Output" }).show();
           } else if (ev.item.type === "widget" && ev.item.widget === "checkin_card") {
             new Notification({ title: "Life Agent · 21:30 晚间打卡", body: "3 秒一键记录今日证据" }).show();
+          } else if (ev.item.type === "widget" && ev.item.widget === "command_approval") {
+            new Notification({
+              title: "Life Agent · 待审批电脑操作",
+              body: "有新的本机命令/脚本请求等待确认",
+            }).show();
           } else if (ev.item.type === "approval") {
             new Notification({
               title: `待审批原则升级 · ${ev.item.path ?? ""}`,

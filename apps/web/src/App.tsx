@@ -347,8 +347,10 @@ export function App() {
 
   const activeThread = threads.find((t) => t.id === activeId);
 
+  const isDesktop = Boolean(window.lifeAgentDesktop?.isDesktop);
+
   return (
-    <div className="app">
+    <div className={`app ${isDesktop ? "desktop-shell" : ""}`}>
       {drawerOpen && <div className="backdrop" onClick={() => setDrawerOpen(false)} />}
 
       <aside className={`sidebar ${drawerOpen ? "open" : ""}`}>
