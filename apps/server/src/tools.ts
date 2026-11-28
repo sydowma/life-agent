@@ -1,90 +1,12 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { Type } from "typebox";
 import { formatDateISO, type RuntimeStore, type VaultDriver } from "@life-agent/core";
 import type { EvidenceCitation, MirrorDashboard, ServerEvent } from "@life-agent/protocol";
-import type { ToolCall, ToolDefinition } from "@life-agent/providers";
-
-export const SELF_EVOLUTION_TOOLS: ToolDefinition[] = [
-  {
-    name: "get_mirror_snapshot",
-    description:
-      "Read deterministic self-evolution metrics: 7d/30d habit streaks, OKR 2-week stalls, due T+30 decisions, 7d Git commit distribution, Codex usage, and active anomalies.",
-    parameters: {
-      type: "object",
-      properties: {
-        date: { type: "string", description: "Optional YYYY-MM-DD date, defaults to today" },
-      },
-    },
-  },
-  {
-    name: "search_vault",
-    description: "Search the user's personal Markdown vault (daily logs, decisions, plans, ops KB) via FTS5.",
-    parameters: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "Search keywords" },
-        limit: { type: "number", description: "Max results (1-10, default 5)" },
-      },
-      required: ["query"],
-    },
-  },
-  {
-    name: "read_vault_file",
-    description: "Read a specific Markdown file inside the vault (e.g. okr/current.md, memory/2026-11-28.md).",
-    parameters: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Relative path inside vault" },
-      },
-      required: ["path"],
-    },
-  },
-  {
-    name: "record_checkin",
-    description:
-      "Write or update today's ## 打卡 and ## 晚间复盘 in memory/YYYY-MM-DD.md when the user reports habit completion, Main Output, English practice, or daily A/B/C rating.",
-    parameters: {
-      type: "object",
-      properties: {
-        day: { type: "string", description: "Optional YYYY-MM-DD, defaults to today" },
-        mainOutputDone: { type: "boolean" },
-        mainOutputNote: { type: "string" },
-        englishDone: { type: "boolean" },
-        englishMode: { type: "string", description: "精听 | Cambly | MVH | 跳过" },
-        rating: { type: "string", enum: ["A", "B", "C", ""] },
-        reviewNote: { type: "string", description: "Optional shipped/drift/tomorrow note appended to ## 晚间复盘" },
-      },
-    },
-  },
-  {
-    name: "create_decision",
-    description:
-      "Log a non-trivial decision into decisions/YYYY-MM-DD-<slug>.md with thesis, expectedOutcome, keyRisk, and automatic T+7/T+30/T+90 calibration review date.",
-    parameters: {
-      type: "object",
-      properties: {
-        title: { type: "string" },
-        thesis: { type: "string" },
-        expectedOutcome: { type: "string" },
-        keyRisk: { type: "string" },
-        reviewInDays: { type: "number", description: "7, 30, or 90 (default 30)" },
-      },
-      required: ["title", "thesis", "expectedOutcome", "keyRisk"],
-    },
-  },
-  {
-    name: "propose_identity_upgrade",
-    description:
-      "Propose a line-level edit to a protected identity file (profile/values.md, profile/goals.md, profile/principles.md, okr/current.md, relationships/family.md). Emits an inline DiffApprovalCard for explicit user approval — never writes without approval.",
-    parameters: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Target protected Markdown path" },
-        reason: { type: "string", description: "Why this upgrade is proposed based on evidence" },
-        proposedContent: { type: "string", description: "Full updated Markdown content for the file" },
-      },
-      required: ["path", "reason", "proposedContent"],
-    },
-  },
-];
 
 export interface ToolExecutionContext {
   threadId: string;
@@ -94,121 +16,458 @@ export interface ToolExecutionContext {
   emit: (event: ServerEvent) => void;
 }
 
-export interface ToolExecutionResult {
+export interface ToolAuditDetails {
   summary: string;
   citations: EvidenceCitation[];
-  output: unknown;
 }
 
-export function executeSelfEvolutionTool(call: ToolCall, ctx: ToolExecutionContext): ToolExecutionResult {
-  const args = call.arguments ?? {};
+export interface PendingComputerAction {
+  id: string;
+  threadId: string;
+  kind: "shell" | "applescript";
+  command: string;
+  cwd: string;
+  reason: string;
+  status: "pending" | "approved" | "rejected";
+  createdAt: string;
+  resolvedAt?: string;
+  exitCode?: number | null;
+  output?: string;
+}
+
+const DANGEROUS_COMMAND_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  { re: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+\/(?:\s|$)/i, reason: "Refused destructive root rm command" },
+  { re: /\bgit\s+push\b/i, reason: "Refused git push — Mark reviews and pushes manually" },
+  { re: /\bsecurity\s+find-(?:generic|internet)-password\b/i, reason: "Refused reading macOS Keychain secrets" },
+  { re: /(?:^|[\s/"'])\.env(?:\.|$|\s|["'])/i, reason: "Refused touching .env secret files" },
+  { re: /(?:^|[\s/"'])tmp\/?/i, reason: "Refused accessing sensitive tmp/ scratch directory" },
+  { re: /(?:~\/\.ssh|\/\.ssh\/)/i, reason: "Refused accessing SSH keys" },
+];
+
+export function validateSafeCommand(command: string): { ok: true } | { ok: false; reason: string } {
+  for (const rule of DANGEROUS_COMMAND_PATTERNS) {
+    if (rule.re.test(command)) return { ok: false, reason: rule.reason };
+  }
+  return { ok: true };
+}
+
+export function checkToolCallSafety(toolName: string, args: unknown): { block?: boolean; reason?: string } | undefined {
+  const obj = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
+  if (toolName === "open_local_target") {
+    const target = String(obj.target ?? "").trim();
+    if (/(^|\/)(tmp|\.env|\.ssh)(\/|$)/i.test(target) || /\.(key|pem)$/i.test(target)) {
+      return { block: true, reason: `Blocked opening sensitive path: ${target}` };
+    }
+  }
+  if (toolName === "propose_computer_action") {
+    const command = String(obj.command ?? "");
+    const check = validateSafeCommand(command);
+    if (!check.ok) return { block: true, reason: check.reason };
+  }
+  return undefined;
+}
+
+export function executeApprovedComputerAction(action: PendingComputerAction): { exitCode: number; output: string } {
+  const check = validateSafeCommand(action.command);
+  if (!check.ok) {
+    throw new Error(check.reason);
+  }
+  if (action.kind === "applescript") {
+    const res = spawnSync("osascript", ["-e", action.command], {
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    const combined = `${res.stdout || ""}${res.stderr ? `\n[stderr]\n${res.stderr}` : ""}`.trim();
+    return { exitCode: res.status ?? 1, output: combined.slice(0, 6000) || "(no output)" };
+  }
+  const cwd = action.cwd && fs.existsSync(action.cwd) ? action.cwd : os.homedir();
+  const res = spawnSync("/bin/zsh", ["-lc", action.command], {
+    cwd,
+    encoding: "utf8",
+    timeout: 25000,
+  });
+  const combined = `${res.stdout || ""}${res.stderr ? `\n[stderr]\n${res.stderr}` : ""}`.trim();
+  return { exitCode: res.status ?? 1, output: combined.slice(0, 6000) || "(no output)" };
+}
+
+function readMacFrontmostContext(): Record<string, unknown> {
+  if (process.platform !== "darwin") {
+    return { platform: process.platform, note: "macOS inspection unavailable on non-darwin host" };
+  }
+  let frontmostApp = "";
+  let frontmostWindow = "";
+  try {
+    frontmostApp = execFileSync(
+      "osascript",
+      ["-e", 'tell application "System Events" to get name of first application process whose frontmost is true'],
+      { encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+  } catch {
+    // ignore accessibility permission errors
+  }
+  try {
+    frontmostWindow = execFileSync(
+      "osascript",
+      [
+        "-e",
+        'tell application "System Events" to tell (first application process whose frontmost is true) to get name of front window',
+      ],
+      { encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+  } catch {
+    // ignore
+  }
+  let battery = "";
+  try {
+    battery = execFileSync("pmset", ["-g", "batt"], { encoding: "utf8", timeout: 1500 })
+      .split("\n")
+      .slice(0, 2)
+      .join(" | ")
+      .trim();
+  } catch {
+    // ignore
+  }
+  return {
+    platform: "darwin",
+    hostname: os.hostname(),
+    frontmostApp: frontmostApp || "unknown",
+    frontmostWindow: frontmostWindow || "",
+    battery,
+    nowLocal: new Date().toLocaleString(),
+  };
+}
+
+function okResult(payload: unknown, summary: string, citations: EvidenceCitation[] = []) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+    details: { summary, citations } satisfies ToolAuditDetails,
+  };
+}
+
+export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, ToolAuditDetails>[] {
   const today = formatDateISO(new Date());
 
-  if (call.name === "get_mirror_snapshot") {
-    const day = typeof args.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(args.date) ? args.date : today;
-    const d = ctx.getDashboard(day);
-    const totalCommits = d.sensors.gitActivity7d.reduce((acc, g) => acc + g.commits, 0);
-    return {
-      summary: `Mirror(${d.date}): Main ${d.habits.mainOutputDoneDays}/7, Eng ${d.habits.englishDoneDays}/7, ${totalCommits} commits(7d), ${d.anomalies.length} alerts`,
-      citations: [],
-      output: {
-        date: d.date,
-        weekday: d.weekday,
-        habits: {
-          mainOutputDoneDays: d.habits.mainOutputDoneDays,
-          mainOutputStreak: d.habits.mainOutputStreak,
-          englishDoneDays: d.habits.englishDoneDays,
-          englishStreak: d.habits.englishStreak,
-          ratings: d.habits.ratings,
-          today: d.habits.today,
+  const getMirrorSnapshot: AgentTool<any, ToolAuditDetails> = {
+    name: "get_mirror_snapshot",
+    label: "Mirror Snapshot",
+    description:
+      "Read deterministic self-evolution metrics from the Git+Markdown vault and local sensors: 7d/30d habit streaks, OKR 2-week stalls, due T+30 decisions, 7d Git commit distribution, Codex usage, and active guardrail anomalies.",
+    parameters: Type.Object({
+      date: Type.Optional(Type.String({ description: "Optional YYYY-MM-DD date, defaults to today" })),
+    }),
+    execute: async (_id, params) => {
+      const day = typeof params?.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(params.date) ? params.date : today;
+      const d = ctx.getDashboard(day);
+      const totalCommits = d.sensors.gitActivity7d.reduce((acc, g) => acc + g.commits, 0);
+      return okResult(
+        {
+          date: d.date,
+          weekday: d.weekday,
+          habits: {
+            mainOutputDoneDays: d.habits.mainOutputDoneDays,
+            mainOutputStreak: d.habits.mainOutputStreak,
+            englishDoneDays: d.habits.englishDoneDays,
+            englishStreak: d.habits.englishStreak,
+            ratings: d.habits.ratings,
+            today: d.habits.today,
+          },
+          okrs: d.okrs,
+          dueDecisions: d.dueDecisions,
+          anomalies: d.anomalies,
+          gitActivity7d: d.sensors.gitActivity7d,
+          calendarEvents: d.sensors.calendarEvents,
+          aiUsage: d.sensors.aiUsage,
         },
-        okrs: d.okrs,
-        dueDecisions: d.dueDecisions,
-        anomalies: d.anomalies,
-        gitActivity7d: d.sensors.gitActivity7d,
-        aiUsage: d.sensors.aiUsage,
-      },
-    };
-  }
+        `Mirror(${d.date}): Main ${d.habits.mainOutputDoneDays}/7, Eng ${d.habits.englishDoneDays}/7, ${totalCommits} commits(7d), ${d.anomalies.length} alerts`,
+      );
+    },
+  };
 
-  if (call.name === "search_vault") {
-    const query = String(args.query ?? "").trim();
-    const limit = Math.min(10, Math.max(1, Number(args.limit ?? 5)));
-    const citations = query ? ctx.store.searchVault(ctx.vault, query, limit) : [];
-    return {
-      summary: `Vault search "${query}" → ${citations.length} hits`,
-      citations,
-      output: { query, hits: citations },
-    };
-  }
+  const searchVault: AgentTool<any, ToolAuditDetails> = {
+    name: "search_vault",
+    label: "Search Vault",
+    description: "Search the user's Git+Markdown personal knowledge base (daily logs, decisions, plans, ops KB) via FTS5.",
+    parameters: Type.Object({
+      query: Type.String({ description: "Search keywords" }),
+      limit: Type.Optional(Type.Number({ description: "Max results (1-10, default 5)" })),
+    }),
+    execute: async (_id, params) => {
+      const query = String(params?.query ?? "").trim();
+      const limit = Math.min(10, Math.max(1, Number(params?.limit ?? 5)));
+      const citations = query ? ctx.store.searchVault(ctx.vault, query, limit) : [];
+      return okResult({ query, hits: citations }, `Vault search "${query}" → ${citations.length} hits`, citations);
+    },
+  };
 
-  if (call.name === "read_vault_file") {
-    const relPath = String(args.path ?? "").trim();
-    const content = ctx.vault.readFileSafe(relPath);
-    return {
-      summary: `Read ${relPath} (${content.length} chars)`,
-      citations: content
+  const readVaultFile: AgentTool<any, ToolAuditDetails> = {
+    name: "read_vault_file",
+    label: "Read Vault File",
+    description: "Read a specific Markdown file inside the Git vault (e.g. okr/current.md, memory/2026-11-28.md, habits/daily.md).",
+    parameters: Type.Object({
+      path: Type.String({ description: "Relative path inside vault" }),
+    }),
+    execute: async (_id, params) => {
+      const relPath = String(params?.path ?? "").trim();
+      const content = ctx.vault.readFileSafe(relPath);
+      const citations: EvidenceCitation[] = content
         ? [{ source: "life-vault", path: relPath, line: 1, snippet: content.slice(0, 140).replace(/\s+/g, " ") }]
-        : [],
-      output: { path: relPath, content: content.slice(0, 4500) },
-    };
-  }
+        : [];
+      return okResult({ path: relPath, content: content.slice(0, 4500) }, `Read ${relPath} (${content.length} chars)`, citations);
+    },
+  };
 
-  if (call.name === "record_checkin") {
-    const day = typeof args.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(args.day) ? args.day : today;
-    const state = ctx.vault.parseCheckin(day);
-    if (typeof args.mainOutputDone === "boolean") state.mainOutputDone = args.mainOutputDone;
-    if (typeof args.mainOutputNote === "string") state.mainOutputNote = args.mainOutputNote.trim();
-    if (typeof args.englishDone === "boolean") state.englishDone = args.englishDone;
-    if (typeof args.englishMode === "string") state.englishMode = args.englishMode.trim();
-    if (typeof args.rating === "string" && ["A", "B", "C", ""].includes(args.rating.toUpperCase())) {
-      state.rating = args.rating.toUpperCase() as "A" | "B" | "C" | "";
-    }
-    const relPath = ctx.vault.writeCheckin(state);
-    if (typeof args.reviewNote === "string" && args.reviewNote.trim()) {
-      ctx.vault.appendBulletToSection(relPath, "## 晚间复盘", args.reviewNote.trim());
-    }
-    ctx.emit(ctx.store.appendEvent({ event: "checkin.updated", checkin: state }));
-    return {
-      summary: `Updated ${relPath} (Main:${state.mainOutputDone ? "✅" : "⬜"} Eng:${state.englishDone ? state.englishMode || "✅" : "⬜"} Rate:${state.rating || "-"})`,
-      citations: [{ source: "life-vault", path: relPath, line: 3, snippet: "Updated ## 打卡" }],
-      output: { path: relPath, checkin: state },
-    };
-  }
+  const recordCheckin: AgentTool<any, ToolAuditDetails> = {
+    name: "record_checkin",
+    label: "Record Check-in",
+    description:
+      "Write or update today's ## 打卡 and ## 晚间复盘 in memory/YYYY-MM-DD.md when the user reports habit completion, Main Output, English practice, or daily A/B/C rating.",
+    parameters: Type.Object({
+      day: Type.Optional(Type.String({ description: "Optional YYYY-MM-DD, defaults to today" })),
+      mainOutputDone: Type.Optional(Type.Boolean()),
+      mainOutputNote: Type.Optional(Type.String()),
+      englishDone: Type.Optional(Type.Boolean()),
+      englishMode: Type.Optional(Type.String({ description: "精听 | Cambly | MVH | 跳过" })),
+      rating: Type.Optional(Type.String({ description: "A | B | C" })),
+      reviewNote: Type.Optional(Type.String({ description: "Optional shipped/drift/tomorrow note appended to ## 晚间复盘" })),
+    }),
+    execute: async (_id, params) => {
+      const day = typeof params?.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(params.day) ? params.day : today;
+      const state = ctx.vault.parseCheckin(day);
+      if (typeof params?.mainOutputDone === "boolean") state.mainOutputDone = params.mainOutputDone;
+      if (typeof params?.mainOutputNote === "string") state.mainOutputNote = params.mainOutputNote.trim();
+      if (typeof params?.englishDone === "boolean") state.englishDone = params.englishDone;
+      if (typeof params?.englishMode === "string") state.englishMode = params.englishMode.trim();
+      if (typeof params?.rating === "string" && ["A", "B", "C", ""].includes(params.rating.toUpperCase())) {
+        state.rating = params.rating.toUpperCase() as "A" | "B" | "C" | "";
+      }
+      const relPath = ctx.vault.writeCheckin(state);
+      if (typeof params?.reviewNote === "string" && params.reviewNote.trim()) {
+        ctx.vault.appendBulletToSection(relPath, "## 晚间复盘", params.reviewNote.trim());
+      }
+      ctx.emit(ctx.store.appendEvent({ event: "checkin.updated", checkin: state }));
+      return okResult(
+        { path: relPath, checkin: state },
+        `Updated ${relPath} (Main:${state.mainOutputDone ? "✅" : "⬜"} Eng:${state.englishDone ? state.englishMode || "✅" : "⬜"} Rate:${state.rating || "-"})`,
+        [{ source: "life-vault", path: relPath, line: 3, snippet: "Updated ## 打卡" }],
+      );
+    },
+  };
 
-  if (call.name === "create_decision") {
-    const decision = ctx.vault.createDecision(
-      {
-        title: String(args.title ?? "Untitled Decision"),
-        thesis: String(args.thesis ?? ""),
-        expectedOutcome: String(args.expectedOutcome ?? ""),
-        keyRisk: String(args.keyRisk ?? ""),
-        reviewInDays: Math.min(365, Math.max(1, Number(args.reviewInDays ?? 30))),
-        challengeWithCoach: false,
-      },
-      today,
-    );
-    return {
-      summary: `Logged decision "${decision.title}" (review ${decision.reviewAt})`,
-      citations: [{ source: "life-vault", path: decision.path, line: 1, snippet: decision.title }],
-      output: { decision },
-    };
-  }
+  const createDecision: AgentTool<any, ToolAuditDetails> = {
+    name: "create_decision",
+    label: "Log Decision",
+    description:
+      "Log a non-trivial decision into decisions/YYYY-MM-DD-<slug>.md with thesis, expectedOutcome, keyRisk, and automatic T+7/T+30/T+90 calibration review date.",
+    parameters: Type.Object({
+      title: Type.String(),
+      thesis: Type.String(),
+      expectedOutcome: Type.String(),
+      keyRisk: Type.String(),
+      reviewInDays: Type.Optional(Type.Number({ description: "7, 30, or 90 (default 30)" })),
+    }),
+    execute: async (_id, params) => {
+      const decision = ctx.vault.createDecision(
+        {
+          title: String(params?.title ?? "Untitled Decision"),
+          thesis: String(params?.thesis ?? ""),
+          expectedOutcome: String(params?.expectedOutcome ?? ""),
+          keyRisk: String(params?.keyRisk ?? ""),
+          reviewInDays: Math.min(365, Math.max(1, Number(params?.reviewInDays ?? 30))),
+          challengeWithCoach: false,
+        },
+        today,
+      );
+      return okResult(
+        { decision },
+        `Logged decision "${decision.title}" (review ${decision.reviewAt})`,
+        [{ source: "life-vault", path: decision.path, line: 1, snippet: decision.title }],
+      );
+    },
+  };
 
-  if (call.name === "propose_identity_upgrade") {
-    const created = ctx.store.createApproval(ctx.vault, {
-      threadId: ctx.threadId,
-      path: String(args.path ?? ""),
-      reason: String(args.reason ?? "Identity OS upgrade proposal"),
-      proposedContent: String(args.proposedContent ?? ""),
-    });
-    if (created.itemEvent) ctx.emit(created.itemEvent);
-    return {
-      summary: `Proposed DiffApproval for ${created.approval.path} (awaiting user confirmation)`,
-      citations: [{ source: "life-vault", path: created.approval.path, line: 1, snippet: created.approval.reason }],
-      output: { approvalId: created.approval.id, path: created.approval.path, status: created.approval.status },
-    };
-  }
+  const proposeIdentityUpgrade: AgentTool<any, ToolAuditDetails> = {
+    name: "propose_identity_upgrade",
+    label: "Propose Identity Upgrade",
+    description:
+      "Propose a line-level edit to a protected identity file (profile/values.md, profile/goals.md, profile/principles.md, okr/current.md, relationships/family.md). Emits an inline DiffApprovalCard for explicit user approval — never writes without approval.",
+    parameters: Type.Object({
+      path: Type.String({ description: "Target protected Markdown path" }),
+      reason: Type.String({ description: "Why this upgrade is proposed based on evidence" }),
+      proposedContent: Type.String({ description: "Full updated Markdown content for the file" }),
+    }),
+    execute: async (_id, params) => {
+      const created = ctx.store.createApproval(ctx.vault, {
+        threadId: ctx.threadId,
+        path: String(params?.path ?? ""),
+        reason: String(params?.reason ?? "Identity OS upgrade proposal"),
+        proposedContent: String(params?.proposedContent ?? ""),
+      });
+      if (created.itemEvent) ctx.emit(created.itemEvent);
+      return okResult(
+        { approvalId: created.approval.id, path: created.approval.path, status: created.approval.status },
+        `Proposed DiffApproval for ${created.approval.path} (awaiting user confirmation)`,
+        [{ source: "life-vault", path: created.approval.path, line: 1, snippet: created.approval.reason }],
+      );
+    },
+  };
 
-  throw new Error(`Unknown tool: ${call.name}`);
+  // ---------- Permissioned macOS Computer-Control Tools (Tier A/B/C) ----------
+
+  const getMacContext: AgentTool<any, ToolAuditDetails> = {
+    name: "get_mac_context",
+    label: "Inspect Mac Context",
+    description:
+      "Tier A (read-only): inspect current macOS frontmost application, active window title, battery state, and today's calendar events.",
+    parameters: Type.Object({}),
+    execute: async () => {
+      const mac = readMacFrontmostContext();
+      const dash = ctx.getDashboard(today);
+      return okResult(
+        { ...mac, calendarEvents: dash.sensors.calendarEvents },
+        `Mac context: app=${String(mac.frontmostApp)} · ${dash.sensors.calendarEvents.length} calendar events`,
+      );
+    },
+  };
+
+  const openLocalTarget: AgentTool<any, ToolAuditDetails> = {
+    name: "open_local_target",
+    label: "Open App / File / URL",
+    description:
+      "Tier B (reversible desktop assist): open a macOS application, safe local file/folder, or https URL on the user's computer using `open`.",
+    parameters: Type.Object({
+      target: Type.String({ description: "App name (with kind='app'), https:// URL, or local path (relative to vault or absolute)" }),
+      kind: Type.Optional(Type.String({ description: "app | url | path (default: auto-detect)" })),
+    }),
+    execute: async (_id, params) => {
+      if (process.platform !== "darwin") {
+        return okResult({ ok: false, error: "Only supported on macOS" }, "open_local_target skipped (non-macOS)");
+      }
+      const raw = String(params?.target ?? "").trim();
+      const kind = String(params?.kind ?? "").trim().toLowerCase();
+      if (!raw) throw new Error("target is required");
+
+      let args: string[];
+      if (kind === "app") {
+        args = ["-a", raw];
+      } else if (kind === "url" || /^https?:\/\//i.test(raw)) {
+        args = [raw];
+      } else {
+        const expanded = raw.startsWith("~/")
+          ? path.join(os.homedir(), raw.slice(2))
+          : path.isAbsolute(raw)
+            ? raw
+            : path.resolve(ctx.vault.root, raw);
+        if (!fs.existsSync(expanded)) {
+          throw new Error(`Path does not exist: ${expanded}`);
+        }
+        args = [expanded];
+      }
+      execFileSync("open", args, { timeout: 5000, stdio: "ignore" });
+      return okResult({ ok: true, opened: raw }, `Opened ${raw}`);
+    },
+  };
+
+  const copyToClipboard: AgentTool<any, ToolAuditDetails> = {
+    name: "copy_to_clipboard",
+    label: "Copy to Clipboard",
+    description:
+      "Tier B (reversible): copy drafted text (e.g., an HR follow-up message or checklist) directly to the macOS clipboard via pbcopy.",
+    parameters: Type.Object({
+      text: Type.String({ description: "Exact text to place in the macOS clipboard" }),
+    }),
+    execute: async (_id, params) => {
+      const text = String(params?.text ?? "");
+      if (!text) throw new Error("text is required");
+      if (process.platform !== "darwin") {
+        return okResult({ ok: false, error: "pbcopy only supported on macOS" }, "Clipboard copy skipped (non-macOS)");
+      }
+      spawnSync("pbcopy", [], { input: text, encoding: "utf8", timeout: 3000 });
+      return okResult({ ok: true, chars: text.length }, `Copied ${text.length} chars to clipboard`);
+    },
+  };
+
+  const sendMacNotification: AgentTool<any, ToolAuditDetails> = {
+    name: "send_mac_notification",
+    label: "Send Mac Notification",
+    description: "Tier B (reversible): display a native macOS notification banner.",
+    parameters: Type.Object({
+      title: Type.String({ description: "Notification title" }),
+      message: Type.String({ description: "Notification body" }),
+    }),
+    execute: async (_id, params) => {
+      const title = String(params?.title ?? "Life Agent").replace(/["\\]/g, " ");
+      const message = String(params?.message ?? "").replace(/["\\]/g, " ");
+      if (process.platform === "darwin") {
+        execFileSync("osascript", ["-e", `display notification "${message}" with title "${title}"`], {
+          timeout: 3000,
+          stdio: "ignore",
+        });
+      }
+      return okResult({ ok: true, title, message }, `Sent macOS notification: ${title}`);
+    },
+  };
+
+  const proposeComputerAction: AgentTool<any, ToolAuditDetails> = {
+    name: "propose_computer_action",
+    label: "Propose Computer Action",
+    description:
+      "Tier C (approval-gated): propose a shell command or AppleScript automation to run on the user's Mac. NEVER runs automatically — emits an inline Action Approval Card so the user can Approve & Run or Reject in 1 click.",
+    parameters: Type.Object({
+      kind: Type.String({ description: "shell | applescript" }),
+      command: Type.String({ description: "Exact zsh command or AppleScript code to execute once approved" }),
+      reason: Type.String({ description: "Concise explanation of why this action helps the user" }),
+      cwd: Type.Optional(Type.String({ description: "Working directory for shell commands (defaults to vault root)" })),
+    }),
+    execute: async (_id, params) => {
+      const kind = params?.kind === "applescript" ? "applescript" : "shell";
+      const command = String(params?.command ?? "").trim();
+      const reason = String(params?.reason ?? "Computer action request").trim();
+      const cwd = String(params?.cwd ?? ctx.vault.root).trim() || ctx.vault.root;
+      if (!command) throw new Error("command is required");
+      const check = validateSafeCommand(command);
+      if (!check.ok) throw new Error(check.reason);
+
+      const actionId = `act_${crypto.randomBytes(5).toString("hex")}`;
+      const action: PendingComputerAction = {
+        id: actionId,
+        threadId: ctx.threadId,
+        kind,
+        command,
+        cwd,
+        reason,
+        status: "pending",
+        createdAt: new Date().toISOString(),
+      };
+      const existing = ctx.store.getKv<Record<string, PendingComputerAction>>("computer_actions", {});
+      existing[actionId] = action;
+      ctx.store.setKv("computer_actions", existing);
+
+      const appended = ctx.store.appendTurnItem({
+        threadId: ctx.threadId,
+        type: "widget",
+        widget: "command_approval",
+        payload: action as unknown as Record<string, unknown>,
+      });
+      ctx.emit(appended.event);
+
+      return okResult(
+        { actionId, status: "pending", kind, command },
+        `Proposed ${kind} action (${actionId}) — awaiting 1-click user approval`,
+      );
+    },
+  };
+
+  return [
+    getMirrorSnapshot,
+    searchVault,
+    readVaultFile,
+    recordCheckin,
+    createDecision,
+    proposeIdentityUpgrade,
+    getMacContext,
+    openLocalTarget,
+    copyToClipboard,
+    sendMacNotification,
+    proposeComputerAction,
+  ];
 }

@@ -15,9 +15,10 @@ declare global {
 }
 
 const STARTERS = [
-  "检查一下我最近 7 天有没有偏离核心目标",
-  "做今天的晚间打卡和复盘",
-  "我要做一个重要决策，帮我按价值观反问我",
+  "/morning",
+  "/mirror",
+  "/evening",
+  "帮我看下当前 Mac 状态并检查我最近 7 天有没有偏离 O1",
 ];
 
 function formatShortTime(iso: string): string {
@@ -46,7 +47,60 @@ function DiffBlock({ diff }: { diff: string }) {
   );
 }
 
-function WidgetCard({ widget, payload }: { widget: string; payload: Record<string, unknown> }) {
+function WidgetCard({
+  widget,
+  payload,
+  onResolveAction,
+}: {
+  widget: string;
+  payload: Record<string, unknown>;
+  onResolveAction?: (actionId: string, decision: "approve" | "reject") => void;
+}) {
+  if (widget === "command_approval") {
+    const id = String(payload.id ?? "");
+    const kind = String(payload.kind ?? "shell");
+    const command = String(payload.command ?? "");
+    const cwd = String(payload.cwd ?? "");
+    const reason = String(payload.reason ?? "");
+    const status = String(payload.status ?? "pending");
+    const exitCode = payload.exitCode;
+    const output = typeof payload.output === "string" ? payload.output : "";
+
+    return (
+      <div className="approval-card">
+        <div className="approval-head">
+          <span>
+            Computer Action · <code>{kind}</code>
+          </span>
+          <span style={{ color: status === "approved" ? "var(--ok)" : "var(--muted)" }}>
+            {status}
+            {typeof exitCode === "number" ? ` (exit ${exitCode})` : ""}
+          </span>
+        </div>
+        {reason && <div style={{ fontSize: 13 }}>{reason}</div>}
+        <div className="diff-box">
+          {cwd && <div style={{ color: "var(--muted)", marginBottom: 4 }}>cwd: {cwd}</div>}
+          <div>$ {command}</div>
+        </div>
+        {output && (
+          <div className="diff-box" style={{ maxHeight: 220, overflowY: "auto" }}>
+            {output}
+          </div>
+        )}
+        {status === "pending" && onResolveAction && (
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="send-btn" onClick={() => onResolveAction(id, "approve")}>
+              Approve &amp; Run
+            </button>
+            <button className="new-btn" onClick={() => onResolveAction(id, "reject")}>
+              Reject
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   const labelMap: Record<string, string> = {
     morning_card: "08:00 晨间卡片",
     checkin_card: "21:30 晚间打卡",
@@ -133,6 +187,8 @@ export function App() {
           upsertItem(ev.item);
         }
         void api.threads().then((t) => setThreads(t.threads));
+      } else if (ev.event === "item.updated" && ev.item.threadId === activeId) {
+        setItems((prev) => prev.map((x) => (x.id === ev.item.id ? ev.item : x)));
       } else if (ev.event === "approval.resolved" && activeId) {
         void api.threadItems(activeId).then((res) => setItems(res.items));
       }
@@ -274,6 +330,18 @@ export function App() {
     if (activeId) {
       const res = await api.threadItems(activeId);
       setItems(res.items);
+    }
+  };
+
+  const handleResolveAction = async (actionId: string, decision: "approve" | "reject") => {
+    try {
+      await api.resolveAction(actionId, decision);
+      if (activeId) {
+        const res = await api.threadItems(activeId);
+        setItems(res.items);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to resolve action");
     }
   };
 
@@ -466,7 +534,14 @@ export function App() {
                   </div>
                 );
               }
-              return <WidgetCard key={item.id} widget={item.widget} payload={item.payload} />;
+              return (
+                <WidgetCard
+                  key={item.id}
+                  widget={item.widget}
+                  payload={item.payload}
+                  onResolveAction={(actionId, decision) => void handleResolveAction(actionId, decision)}
+                />
+              );
             })}
 
             {statusLabel && !streamDelta && (

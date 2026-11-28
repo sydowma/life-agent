@@ -25,10 +25,17 @@ import {
   ThreadKindSchema,
   type ServerEvent,
 } from "@life-agent/protocol";
-import { TwoSpeedProviderRouter, type ChatMessage, type ProviderAdapter } from "@life-agent/providers";
+import { TwoSpeedProviderRouter, type ProviderAdapter } from "@life-agent/providers";
 import { collectSensorSnapshot } from "@life-agent/sensors";
 import { z } from "zod";
-import { executeSelfEvolutionTool, SELF_EVOLUTION_TOOLS } from "./tools.js";
+import { resolvePiBackendConfig, runPiAgentTurn } from "./pi-runtime.js";
+import {
+  checkToolCallSafety,
+  createLifeAgentTools,
+  executeApprovedComputerAction,
+  type PendingComputerAction,
+  type ToolAuditDetails,
+} from "./tools.js";
 
 export interface ServerDeps {
   vault: VaultDriver;
@@ -51,8 +58,58 @@ interface SchedulerWatermarks {
 
 export function createLifeAgentRuntime(deps: ServerDeps) {
   const { vault, store } = deps;
+  const customProvider = deps.provider ?? null;
   const provider = deps.provider ?? new TwoSpeedProviderRouter();
+  const piBackend = resolvePiBackendConfig();
   const emit = deps.broadcast ?? (() => {});
+
+  const expandLoopSlashCommand = (
+    rawText: string,
+    today: string,
+    dashboard: ReturnType<typeof getDashboard>,
+  ): { prompt: string; forcedSpeed?: "fast" | "deep" } => {
+    const cmd = rawText.trim().toLowerCase();
+    if (cmd === "/morning") {
+      return {
+        prompt: [
+          `执行今日（${today} ${dashboard.weekday}）08:00 晨间闭环（Morning Lock）：`,
+          "1. 先调用 `get_mirror_snapshot` 和 `read_vault_file(okr/current.md)` / `read_vault_file(habits/daily.md)`。",
+          "2. 核对昨日遗留 Main Output、今日日程空档、O1/O2 进展和今日英语规则（周二/四 Cambly，其余工作日精听）。",
+          "3. 输出不超过 8 行的聚焦卡片：给出今日唯一建议 Main Output + 英语动作 + 如果有阻塞/漂移直说，并问我是否确认锁定；如果可以顺手帮我打开目标文件或复制跟进文案到剪贴板，主动提出。",
+        ].join("\n"),
+      };
+    }
+    if (cmd === "/evening") {
+      return {
+        prompt: [
+          `执行今日（${today} ${dashboard.weekday}）21:30 晚间闭环（Fact-Checked Evening Close）：`,
+          "1. 先调用 `get_mirror_snapshot` 核对今天和近 7 天真实 Git 提交、当前打卡状态和未闭环事项。",
+          "2. 简短对比我今天实际产出与主线 OKR，再向我发一个极简 1 句话晚间打卡提问（Main Output、英语听说、漂移点、A/B/C 评级、明天唯一 Main Output），等我回复后写入 `memory/YYYY-MM-DD.md`。",
+        ].join("\n"),
+      };
+    }
+    if (cmd === "/mirror") {
+      return {
+        prompt: [
+          `执行言行一致现实镜像审计（Stated vs. Revealed Mirror Audit，${today}）：`,
+          "1. 调用 `get_mirror_snapshot` 并结合我的 `profile/values.md`、`profile/principles.md` 和 `okr/current.md`。",
+          "2. 逐条对照 5 条纠偏触发器（造工具逃避、并行 >3 项、舒适区替代、过程当结果、OKR 停滞），用具体数字指出最大言行落差，并给出今天唯一 15 分钟止损动作。",
+        ].join("\n"),
+      };
+    }
+    if (cmd === "/weekly") {
+      return {
+        forcedSpeed: "deep",
+        prompt: [
+          `执行本周个人 OS 深度周复盘与升级提案（Weekly OS Release，${today}）：`,
+          "1. 调用 `get_mirror_snapshot` 并读取 `okr/current.md`、`profile/principles.md`。",
+          "2. 输出确定性 7 天记分卡（Main Output、英语、A/B/C、Git 分布、到期决策）+ 深度言行审计。",
+          "3. 如果发现值得固化的规则或需要调整的 OKR，最多提出 1–2 个 `propose_identity_upgrade` Diff 审批卡供我一键提交到 Git 知识库。",
+        ].join("\n"),
+      };
+    }
+    return { prompt: rawText };
+  };
 
   store.ensureDefaultThreads();
 
@@ -185,10 +242,10 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
 
     // Load prior multi-turn conversation history BEFORE appending the new user message
     const existingItems = store.listThreadItems(threadId, 60);
-    const historyMessages: ChatMessage[] = existingItems
+    const historyMessages = existingItems
       .filter((it): it is Extract<typeof it, { type: "message" }> => it.type === "message")
       .slice(-16)
-      .map((it) => ({ role: it.role, content: it.text }));
+      .map((it) => ({ role: it.role, text: it.text }));
 
     // Auto-title generic sessions from the first user prompt
     if (historyMessages.length === 0 && /^(Session \d|New Session)/.test(thread.title)) {
@@ -207,12 +264,17 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     const today = formatDateISO(new Date());
     const tier1 = vault.loadTier1Context(5000);
     const dashboard = getDashboard(today);
+    const expanded = expandLoopSlashCommand(input.text, today, dashboard);
+    const effectiveSpeed = expanded.forcedSpeed ?? input.speed;
     const systemPrompt = [
-      "You are Mark's Self-Evolution Personal Agent (Direct, Sharp Socratic Coach).",
-      "Your purpose is NOT to flatter or automate external SaaS busywork — your purpose is to sharpen judgment, expose stated-vs-revealed gaps, and help the user compound.",
+      "You are Mark's Self-Evolution Personal Agent (Direct, Sharp Socratic Coach) powered by pi-agent-core.",
+      "Your brain is backed by an open-source, Git-versioned Markdown vault you can read, search, and safely propose diffs against.",
+      "Your purpose is NOT to flatter — your purpose is to sharpen judgment, expose stated-vs-revealed gaps, remove friction via safe macOS computer control, and compound Mark's Personal OS.",
       "Reply concisely in Simplified Chinese Markdown unless the user explicitly asks for English.",
-      "Use your tools actively: call `record_checkin` when the user reports progress/habits/rating, `create_decision` when logging a decision, `search_vault`/`read_vault_file` when recalling history, `get_mirror_snapshot` when checking drift, and `propose_identity_upgrade` whenever proposing changes to `profile/*` or `okr/current.md`.",
-      "Never fabricate streaks, counts, or file edits — execute the tool first, then answer concisely with evidence.",
+      "Use your tools actively:",
+      "- Vault & Mirror: `get_mirror_snapshot`, `search_vault`, `read_vault_file`, `record_checkin`, `create_decision`, `propose_identity_upgrade` (for protected `profile/*` or `okr/current.md`).",
+      "- Computer Control (macOS): Tier A `get_mac_context`; Tier B `open_local_target`, `copy_to_clipboard`, `send_mac_notification`; Tier C `propose_computer_action` (shell/AppleScript — always emits an inline 1-click Approval Card, never runs silently).",
+      "Never fabricate streaks, counts, file edits, or command outputs — execute or propose the tool first, then answer concisely with evidence.",
       `Today: ${today} (${dashboard.weekday})`,
       `Habits(7d): MainOutput=${dashboard.habits.mainOutputDoneDays}/7 (streak ${dashboard.habits.mainOutputStreak}), English=${dashboard.habits.englishDoneDays}/7 (streak ${dashboard.habits.englishStreak})`,
       `Due Decisions: ${dashboard.dueDecisions.map((d) => d.title).join(", ") || "none"}`,
@@ -223,93 +285,52 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       tier1,
     ].join("\n");
 
-    const conversation: ChatMessage[] = [...historyMessages, { role: "user", content: input.text }];
     const runId = `run_${crypto.randomBytes(5).toString("hex")}`;
-    let finalText = "";
-    let lastProvider: string = provider.name;
-    let lastModel: string = input.speed;
-    const maxSteps = 5;
+    const tools = createLifeAgentTools({
+      threadId,
+      vault,
+      store,
+      getDashboard,
+      emit: emitAndStream,
+    });
 
-    for (let step = 0; step < maxSteps; step += 1) {
-      if (hooks?.signal?.aborted) break;
-      hooks?.onEvent?.("status", { phase: "thinking", label: step === 0 ? "思考中…" : "整合结果中…" });
-      let stepStreamed = false;
-      const completion = await provider.complete({
-        systemPrompt,
-        messages: conversation,
-        tools: SELF_EVOLUTION_TOOLS,
-        speed: input.speed,
-        signal: hooks?.signal,
-        onDelta: (delta) => {
-          stepStreamed = true;
-          emit({ seq: 0, event: "run.delta", threadId, runId, delta });
-          hooks?.onEvent?.("delta", { threadId, runId, delta });
-        },
-      });
-      lastProvider = completion.provider;
-      lastModel = completion.model;
-
-      if (!completion.toolCalls || completion.toolCalls.length === 0) {
-        finalText = completion.text;
-        break;
-      }
-
-      if (stepStreamed) {
-        hooks?.onEvent?.("delta_reset", { threadId, runId });
-      }
-
-      conversation.push({
-        role: "assistant",
-        content: completion.text,
-        toolCalls: completion.toolCalls,
-      });
-
-      for (const tc of completion.toolCalls) {
-        if (hooks?.signal?.aborted) break;
-        hooks?.onEvent?.("status", { phase: "tool", label: `调用 ${tc.name}…` });
-        let toolOutput: unknown;
-        try {
-          const execRes = executeSelfEvolutionTool(tc, {
-            threadId,
-            vault,
-            store,
-            getDashboard,
-            emit: emitAndStream,
-          });
-          toolOutput = execRes.output;
-          const toolItem = store.appendTurnItem({
-            threadId,
-            type: "tool_event",
-            tool: tc.name,
-            summary: execRes.summary,
-            citations: execRes.citations,
-          });
-          emitAndStream(toolItem.event);
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          toolOutput = { error: errMsg };
-          const toolItem = store.appendTurnItem({
-            threadId,
-            type: "tool_event",
-            tool: tc.name,
-            summary: `Tool error: ${errMsg}`,
-            citations: [],
-          });
-          emitAndStream(toolItem.event);
-        }
-
-        conversation.push({
-          role: "tool",
-          toolCallId: tc.id,
-          toolName: tc.name,
-          content: JSON.stringify(toolOutput),
+    const piRes = await runPiAgentTurn({
+      systemPrompt,
+      history: historyMessages,
+      userText: expanded.prompt,
+      tools,
+      speed: effectiveSpeed,
+      sessionId: threadId,
+      backend: piBackend,
+      fallbackAdapter: provider,
+      useFallbackAdapter: Boolean(customProvider) || !piBackend.useNativePi,
+      signal: hooks?.signal,
+      beforeToolCall: checkToolCallSafety,
+      onStatus: (phase, label) => hooks?.onEvent?.("status", { phase, label }),
+      onThinkingDelta: () => hooks?.onEvent?.("status", { phase: "thinking", label: "深度思考中…" }),
+      onDeltaReset: () => hooks?.onEvent?.("delta_reset", { threadId, runId }),
+      onTextDelta: (delta) => {
+        emit({ seq: 0, event: "run.delta", threadId, runId, delta });
+        hooks?.onEvent?.("delta", { threadId, runId, delta });
+      },
+      onToolEnd: ({ toolName, details, isError, errorText }) => {
+        const audit = (details ?? {}) as Partial<ToolAuditDetails>;
+        const summary = isError
+          ? `Tool error: ${errorText || "execution failed"}`
+          : audit.summary || `Executed ${toolName}`;
+        const toolItem = store.appendTurnItem({
+          threadId,
+          type: "tool_event",
+          tool: toolName,
+          summary,
+          citations: Array.isArray(audit.citations) ? audit.citations : [],
         });
-      }
-    }
+        emitAndStream(toolItem.event);
+      },
+    });
 
-    if (!finalText) {
-      finalText = hooks?.signal?.aborted ? "（已停止生成）" : "已完成工具调用（请查看上方工具记录）。";
-    }
+    const finalText =
+      piRes.text || (piRes.aborted ? "（已停止生成）" : "已完成工具调用（请查看上方工具记录）。");
 
     const assistantCreated = store.appendTurnItem({
       threadId,
@@ -322,10 +343,10 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     const result = {
       userItem: userCreated.item,
       assistantItem: assistantCreated.item,
-      provider: lastProvider,
-      model: lastModel,
+      provider: piRes.provider,
+      model: piRes.model,
     };
-    if (input.clientRequestId && !hooks?.signal?.aborted) store.saveIdempotent(input.clientRequestId, result);
+    if (input.clientRequestId && !piRes.aborted) store.saveIdempotent(input.clientRequestId, result);
     hooks?.onEvent?.("done", result);
     return result;
   };
@@ -366,9 +387,15 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       ok: true,
       service: "life-agent-server",
       version: "0.1.0",
+      engine: "pi-agent-core",
       vaultPath: vault.root,
-      provider:
-        provider instanceof TwoSpeedProviderRouter ? provider.activeBackendSummary() : provider.name,
+      provider: customProvider
+        ? `pi-agent (${customProvider.name})`
+        : piBackend.useNativePi
+          ? piBackend.summary
+          : provider instanceof TwoSpeedProviderRouter
+            ? `pi-agent (${provider.activeBackendSummary()})`
+            : `pi-agent (${provider.name})`,
       now: new Date().toISOString(),
     }),
   );
@@ -606,6 +633,42 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
+  });
+
+  app.post("/v1/actions/:id/resolve", async (c) => {
+    const id = c.req.param("id");
+    const body = z.object({ decision: z.enum(["approve", "reject"]) }).parse(await c.req.json());
+    const actions = store.getKv<Record<string, PendingComputerAction>>("computer_actions", {});
+    const action = actions[id];
+    if (!action) return c.json({ error: "action_not_found" }, 404);
+    if (action.status !== "pending") return c.json({ error: `Action ${id} is already ${action.status}` }, 400);
+
+    action.resolvedAt = new Date().toISOString();
+    if (body.decision === "reject") {
+      action.status = "rejected";
+    } else {
+      try {
+        const res = executeApprovedComputerAction(action);
+        action.status = "approved";
+        action.exitCode = res.exitCode;
+        action.output = res.output;
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    actions[id] = action;
+    store.setKv("computer_actions", actions);
+    const updatedItem = store.updateWidgetPayload(
+      "command_approval",
+      "id",
+      id,
+      action as unknown as Record<string, unknown>,
+    );
+    if (updatedItem) {
+      emit(store.appendEvent({ event: "item.updated", item: updatedItem }));
+    }
+    return c.json({ action });
   });
 
   app.get("/v1/vault/files", (c) => {

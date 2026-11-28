@@ -66,6 +66,8 @@ describe("@life-agent/server integration", () => {
 
     const health = await app.request("/v1/health");
     expect(health.status).toBe(200);
+    const healthJson = (await health.json()) as { engine?: string };
+    expect(healthJson.engine).toBe("pi-agent-core");
 
     // 1. Idempotent 1-tap check-in
     const c1 = await app.request("/v1/checkin", {
@@ -331,6 +333,87 @@ describe("@life-agent/server integration", () => {
     );
     expect(parsed.toolCalls).toHaveLength(1);
     expect(parsed.toolCalls[0].name).toBe("get_mirror_snapshot");
+    store.close();
+  });
+
+  it("gates Tier C computer actions behind 1-click approval and blocks unsafe commands via pi-agent beforeToolCall", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "life-agent-comp-"));
+    tmpDirs.push(root);
+    fs.mkdirSync(path.join(root, "profile"), { recursive: true });
+    fs.mkdirSync(path.join(root, "okr"), { recursive: true });
+    fs.mkdirSync(path.join(root, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(root, "profile/values.md"), "# Values\n", "utf8");
+    fs.writeFileSync(path.join(root, "okr/current.md"), "## O1：Test\n", "utf8");
+
+    let calls = 0;
+    const computerProvider: ProviderAdapter = {
+      name: "comp-coach",
+      async complete(req) {
+        calls += 1;
+        const last = req.messages[req.messages.length - 1] as ChatMessage;
+        if (calls === 1 && last.role === "user") {
+          return {
+            text: "",
+            toolCalls: [
+              {
+                id: "tc_blocked",
+                name: "propose_computer_action",
+                arguments: { kind: "shell", command: "git push origin main", reason: "push test" },
+              },
+              {
+                id: "tc_safe",
+                name: "propose_computer_action",
+                arguments: { kind: "shell", command: "echo pi-agent-ok", reason: "echo test" },
+              },
+            ],
+            provider: "comp-coach",
+            model: "fast",
+          };
+        }
+        return { text: "已提交安全的命令审批卡，危险命令已被拦截。", toolCalls: [], provider: "comp-coach", model: "fast" };
+      },
+    };
+
+    const vault = new VaultDriver(root);
+    const store = new RuntimeStore(path.join(root, ".state"));
+    const { app } = createLifeAgentRuntime({
+      vault,
+      store,
+      provider: computerProvider,
+      enableCalendar: false,
+      gitRepoDirs: [],
+    });
+
+    const res = await app.request("/v1/threads/thread_chat/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "测试电脑控制审批", speed: "fast" }),
+    });
+    expect(res.status).toBe(200);
+
+    const itemsRes = await app.request("/v1/threads/thread_chat/items");
+    const { items } = (await itemsRes.json()) as {
+      items: Array<{ type: string; widget?: string; payload?: Record<string, unknown>; summary?: string }>;
+    };
+    // Unsafe git push was blocked by pi-agent beforeToolCall hook
+    expect(items.some((i) => i.type === "tool_event" && i.summary?.includes("git push"))).toBe(true);
+    // Safe echo created a pending command_approval widget
+    const actionWidget = items.find((i) => i.type === "widget" && i.widget === "command_approval");
+    expect(actionWidget).toBeTruthy();
+    const actionId = String(actionWidget?.payload?.id ?? "");
+    expect(actionWidget?.payload?.status).toBe("pending");
+
+    // Approve & Run executes and captures stdout
+    const approveRes = await app.request(`/v1/actions/${actionId}/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision: "approve" }),
+    });
+    expect(approveRes.status).toBe(200);
+    const approveJson = (await approveRes.json()) as { action: { status: string; exitCode: number; output: string } };
+    expect(approveJson.action.status).toBe("approved");
+    expect(approveJson.action.exitCode).toBe(0);
+    expect(approveJson.action.output).toContain("pi-agent-ok");
     store.close();
   });
 });

@@ -415,6 +415,26 @@ export class RuntimeStore {
     return { approval: updated, event };
   }
 
+  public updateWidgetPayload(
+    widget: string,
+    matchKey: string,
+    matchValue: string,
+    nextPayload: Record<string, unknown>,
+  ): TurnItem | null {
+    const rows = this.db
+      .prepare("SELECT id, payload_json FROM turn_items WHERE type = 'widget'")
+      .all() as Array<{ id: string; payload_json: string }>;
+    for (const row of rows) {
+      const parsed = JSON.parse(row.payload_json) as Extract<TurnItem, { type: "widget" }>;
+      if (parsed.widget === widget && parsed.payload?.[matchKey] === matchValue) {
+        parsed.payload = nextPayload;
+        this.db.prepare("UPDATE turn_items SET payload_json = ? WHERE id = ?").run(JSON.stringify(parsed), row.id);
+        return parsed;
+      }
+    }
+    return null;
+  }
+
   // ---------- KV / Scheduler / Idempotency / Sensors / Devices ----------
 
   public getKv<T>(key: string, fallback: T): T {

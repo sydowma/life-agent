@@ -215,11 +215,24 @@ export function detectAnomalies(
 
   // Stated vs. revealed preference drift check from read-only Git sensor
   const totalCommits = sensors.gitActivity7d.reduce((acc, r) => acc + r.commits, 0);
-  if (totalCommits >= 8 && habits.englishDoneDays === 0 && habits.mainOutputDoneDays === 0) {
+  if (totalCommits >= 8 && habits.mainOutputDoneDays === 0) {
+    anomalies.push({
+      kind: "alignment_drift",
+      severity: habits.englishDoneDays === 0 ? "high" : "medium",
+      message: `言行镜像提醒（纠偏 #1）：近 7 天写代码提交 ${totalCommits} 次，但 Main Output 打卡为 0/7——检查是否在用造工具逃避核心主线。`,
+    });
+  }
+
+  // Parallelism overload check (Guardrail #2: > 3 active repos in 7d)
+  const activeRepos = sensors.gitActivity7d.filter((r) => r.commits > 0);
+  if (activeRepos.length > 3) {
     anomalies.push({
       kind: "alignment_drift",
       severity: "medium",
-      message: `言行镜像提醒：近 7 天写代码提交 ${totalCommits} 次，但核心打卡（Main Output / 英语）为 0——检查是否在用造工具逃避主线。`,
+      message: `并行过载提醒（纠偏 #2）：近 7 天同时在 ${activeRepos.length} 个仓库提交（${activeRepos
+        .slice(0, 4)
+        .map((r) => `${r.repo}:${r.commits}`)
+        .join(", ")}）——超过 3 个并行项，先收一个口再开新的。`,
     });
   }
 

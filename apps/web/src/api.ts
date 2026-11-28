@@ -152,6 +152,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ decision }),
     }),
+  resolveAction: (id: string, decision: "approve" | "reject") =>
+    req<{ action: Record<string, unknown> }>(`/v1/actions/${id}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({ decision }),
+    }),
   createPairing: () =>
     req<{ code: string; serverUrl: string; pairingUri: string; expiresAt: string }>("/v1/pairing/create", {
       method: "POST",
