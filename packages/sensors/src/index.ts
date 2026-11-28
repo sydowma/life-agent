@@ -12,13 +12,18 @@ export interface SensorOptions {
   latestMobileEnergy?: MobileSensorIngest | null;
 }
 
+let calendarCache: { expiresAt: number; events: SensorSnapshot["calendarEvents"] } | null = null;
+
 export function readCalendarSensor(vaultPath: string, days = 2): SensorSnapshot["calendarEvents"] {
+  if (calendarCache && calendarCache.expiresAt > Date.now()) {
+    return calendarCache.events;
+  }
   const script = path.join(vaultPath, "scripts", "calendar.sh");
   if (!fs.existsSync(script)) return [];
   try {
     const out = execFileSync(script, [String(days)], {
       encoding: "utf8",
-      timeout: 5000,
+      timeout: 1500,
       stdio: ["ignore", "pipe", "ignore"],
     });
     const events: SensorSnapshot["calendarEvents"] = [];
@@ -50,8 +55,11 @@ export function readCalendarSensor(vaultPath: string, days = 2): SensorSnapshot[
         end: current.end ?? "",
       });
     }
-    return events.slice(0, 12);
+    const result = events.slice(0, 12);
+    calendarCache = { expiresAt: Date.now() + 5 * 60 * 1000, events: result };
+    return result;
   } catch {
+    calendarCache = { expiresAt: Date.now() + 5 * 60 * 1000, events: [] };
     return [];
   }
 }
