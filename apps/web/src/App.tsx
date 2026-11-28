@@ -46,11 +46,39 @@ function DiffBlock({ diff }: { diff: string }) {
   );
 }
 
+function WidgetCard({ widget, payload }: { widget: string; payload: Record<string, unknown> }) {
+  const labelMap: Record<string, string> = {
+    morning_card: "08:00 晨间卡片",
+    checkin_card: "21:30 晚间打卡",
+    weekly_stats: "周镜像复盘",
+    decision_card: "决策台账",
+  };
+  const label = labelMap[widget] || widget;
+  const text =
+    typeof payload.text === "string"
+      ? payload.text
+      : typeof payload.summary === "string"
+        ? payload.summary
+        : widget === "checkin_card"
+          ? `今日（${String(payload.date ?? "")}）晚间打卡时间到。直接回复你的 Main Output、英语听说、漂移点与 A/B/C 评级，我会写入当日日记。`
+          : JSON.stringify(payload, null, 2);
+
+  return (
+    <div className="loop-card">
+      <div className="loop-card-head">{label}</div>
+      <div className="md">
+        <Markdown remarkPlugins={[remarkGfm]}>{text}</Markdown>
+      </div>
+    </div>
+  );
+}
+
 export function App() {
   const [threads, setThreads] = useState<Thread[]>([]);
   const [activeId, setActiveId] = useState<string>("");
   const [items, setItems] = useState<TurnItem[]>([]);
   const [streamDelta, setStreamDelta] = useState<string>("");
+  const [statusLabel, setStatusLabel] = useState<string>("");
   const [provider, setProvider] = useState<string>("");
   const [input, setInput] = useState<string>("");
   const [speed, setSpeed] = useState<"fast" | "deep">("fast");
@@ -65,6 +93,12 @@ export function App() {
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const activeStreamThreadRef = useRef<string | null>(null);
+
+  const upsertItem = (item: TurnItem) => {
+    setItems((prev) => (prev.some((x) => x.id === item.id) ? prev : [...prev, item]));
+  };
 
   const loadThreads = async (preferredId?: string) => {
     const [h, t] = await Promise.all([api.health(), api.threads()]);
@@ -88,12 +122,15 @@ export function App() {
 
   useEffect(() => {
     const disconnect = connectEventStream((ev) => {
-      if (ev.event === "run.delta" && ev.threadId === activeId) {
+      // Avoid double-appending deltas while this tab is already streaming via SSE
+      if (ev.event === "run.delta" && ev.threadId === activeId && activeStreamThreadRef.current !== activeId) {
         setStreamDelta((prev) => prev + ev.delta);
       } else if (ev.event === "item.created") {
-        setStreamDelta("");
         if (ev.item.threadId === activeId) {
-          setItems((prev) => (prev.some((x) => x.id === ev.item.id) ? prev : [...prev, ev.item]));
+          if (ev.item.type === "message" && ev.item.role === "assistant") {
+            setStreamDelta("");
+          }
+          upsertItem(ev.item);
         }
         void api.threads().then((t) => setThreads(t.threads));
       } else if (ev.event === "approval.resolved" && activeId) {
@@ -104,8 +141,15 @@ export function App() {
   }, [activeId]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [items, streamDelta]);
+    bottomRef.current?.scrollIntoView({ behavior: streamDelta ? "auto" : "smooth" });
+  }, [items, streamDelta, statusLabel]);
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
+  }, [input]);
 
   useEffect(() => {
     const bridge = window.lifeAgentDesktop;
@@ -146,6 +190,10 @@ export function App() {
     }
   };
 
+  const handleStop = () => {
+    abortRef.current?.abort();
+  };
+
   const sendText = async (raw: string) => {
     const text = raw.trim();
     if (!text || sending) return;
@@ -158,20 +206,59 @@ export function App() {
       targetId = thread.id;
     }
 
+    const controller = new AbortController();
+    abortRef.current = controller;
+    activeStreamThreadRef.current = targetId;
+
     setInput("");
     setErrorMsg("");
     setSending(true);
     setStreamDelta("");
+    setStatusLabel("思考中…");
+
     try {
-      await api.sendMessage(targetId, text, speed);
+      await api.streamMessage(
+        targetId,
+        text,
+        speed,
+        {
+          onStatus: (st) => setStatusLabel(st.label),
+          onItem: (item) => {
+            if (item.type === "message" && item.role === "assistant") {
+              setStreamDelta("");
+              setStatusLabel("");
+            }
+            upsertItem(item);
+          },
+          onDelta: (delta) => {
+            setStatusLabel("");
+            setStreamDelta((prev) => prev + delta);
+          },
+          onDeltaReset: () => setStreamDelta(""),
+          onDone: () => {
+            setStreamDelta("");
+            setStatusLabel("");
+          },
+        },
+        controller.signal,
+      );
+      const updatedThreads = await api.threads();
+      setThreads(updatedThreads.threads);
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === "AbortError")) {
+        setErrorMsg(err instanceof Error ? err.message : "Failed to send message");
+      }
+      // Re-sync thread state in case partial items were persisted
       const [updatedItems, updatedThreads] = await Promise.all([api.threadItems(targetId), api.threads()]);
       setItems(updatedItems.items);
       setThreads(updatedThreads.threads);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to send message");
     } finally {
+      abortRef.current = null;
+      activeStreamThreadRef.current = null;
       setSending(false);
       setStreamDelta("");
+      setStatusLabel("");
+      setTimeout(() => inputRef.current?.focus(), 30);
     }
   };
 
@@ -306,7 +393,7 @@ export function App() {
 
         <div className="messages-scroll">
           <div className="messages-inner">
-            {items.length === 0 && !streamDelta && (
+            {items.length === 0 && !streamDelta && !statusLabel && (
               <div className="empty-state">
                 <h2>Self-Evolution Coach</h2>
                 <p>已挂载个人 Tier 1 价值观、OKR、日记与只读现实镜像。直接开始对话。</p>
@@ -379,18 +466,22 @@ export function App() {
                   </div>
                 );
               }
-              return (
-                <div key={item.id} className="tool-pill">
-                  [{item.widget}] {String((item.payload as { text?: string }).text ?? JSON.stringify(item.payload))}
-                </div>
-              );
+              return <WidgetCard key={item.id} widget={item.widget} payload={item.payload} />;
             })}
+
+            {statusLabel && !streamDelta && (
+              <div className="status-pill">
+                <span className="pulse-dot" />
+                {statusLabel}
+              </div>
+            )}
 
             {streamDelta && (
               <div className="msg-row assistant">
-                <div className="bubble assistant">
+                <div className="bubble assistant streaming">
                   <div className="md">
                     <Markdown remarkPlugins={[remarkGfm]}>{streamDelta}</Markdown>
+                    <span className="stream-cursor" aria-hidden="true" />
                   </div>
                 </div>
               </div>
@@ -432,14 +523,20 @@ export function App() {
                   Deep
                 </button>
               </div>
-              <button
-                type="button"
-                className="send-btn"
-                disabled={sending || !input.trim()}
-                onClick={() => void sendText(input)}
-              >
-                {sending ? "..." : "Send"}
-              </button>
+              {sending ? (
+                <button type="button" className="stop-btn" onClick={handleStop}>
+                  Stop
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="send-btn"
+                  disabled={!input.trim()}
+                  onClick={() => void sendText(input)}
+                >
+                  Send
+                </button>
+              )}
             </div>
           </div>
         </div>

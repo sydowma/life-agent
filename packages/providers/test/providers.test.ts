@@ -74,4 +74,53 @@ describe("@life-agent/providers Gemini & local OpenAI-compat proxy", () => {
       expect.objectContaining({ method: "POST" }),
     );
   });
+
+  it("streams OpenAI-compatible SSE tokens incrementally and reassembles streamed tool_calls", async () => {
+    process.env.LIFE_AGENT_PROVIDER = "openai";
+    process.env.LIFE_AGENT_OPENAI_BASE_URL = "http://127.0.0.1:3425/v1";
+    delete process.env.LIFE_AGENT_OPENAI_API_KEY;
+    process.env.LIFE_AGENT_FAST_MODEL = "auto/gpt-6.2-sol";
+
+    const encoder = new TextEncoder();
+    const sseChunks = [
+      ": keepalive\n\n",
+      'data: {"choices":[{"delta":{"content":"你好"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"，Mark"}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_mirror_snapshot","arguments":"{\\"da"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"te\\":\\"2026-11-28\\"}"}}]}}]}\n\n',
+      "data: [DONE]\n\n",
+    ];
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of sseChunks) controller.enqueue(encoder.encode(chunk));
+        controller.close();
+      },
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(body, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const deltas: string[] = [];
+    const router = new TwoSpeedProviderRouter();
+    const res = await router.complete({
+      systemPrompt: "Coach",
+      messages: [{ role: "user", content: "hi" }],
+      speed: "fast",
+      onDelta: (d) => deltas.push(d),
+    });
+
+    expect(deltas).toEqual(["你好", "，Mark"]);
+    expect(res.text).toBe("你好，Mark");
+    expect(res.toolCalls).toHaveLength(1);
+    expect(res.toolCalls[0]).toEqual({
+      id: "call_1",
+      name: "get_mirror_snapshot",
+      arguments: { date: "2026-11-28" },
+    });
+  });
 });

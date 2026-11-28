@@ -155,17 +155,33 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     return { timestamp: now.toISOString(), actions };
   };
 
+  interface ThreadStreamHooks {
+    signal?: AbortSignal;
+    onEvent?: (event: string, data: unknown) => void;
+  }
+
   const handleThreadMessage = async (
     threadId: string,
     input: { text: string; speed: "fast" | "deep"; clientRequestId?: string },
+    hooks?: ThreadStreamHooks,
   ) => {
     if (input.clientRequestId) {
       const cached = store.getIdempotent<{ userItem: unknown; assistantItem: unknown }>(input.clientRequestId);
-      if (cached) return cached;
+      if (cached) {
+        hooks?.onEvent?.("done", cached);
+        return cached;
+      }
     }
 
     const thread = store.getThread(threadId);
     if (!thread) throw new Error(`Thread not found: ${threadId}`);
+
+    const emitAndStream = (ev: ServerEvent) => {
+      emit(ev);
+      if (ev.event === "item.created") {
+        hooks?.onEvent?.("item", ev.item);
+      }
+    };
 
     // Load prior multi-turn conversation history BEFORE appending the new user message
     const existingItems = store.listThreadItems(threadId, 60);
@@ -186,7 +202,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       role: "user",
       text: input.text,
     });
-    emit(userCreated.event);
+    emitAndStream(userCreated.event);
 
     const today = formatDateISO(new Date());
     const tier1 = vault.loadTier1Context(5000);
@@ -215,13 +231,19 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     const maxSteps = 5;
 
     for (let step = 0; step < maxSteps; step += 1) {
+      if (hooks?.signal?.aborted) break;
+      hooks?.onEvent?.("status", { phase: "thinking", label: step === 0 ? "思考中…" : "整合结果中…" });
+      let stepStreamed = false;
       const completion = await provider.complete({
         systemPrompt,
         messages: conversation,
         tools: SELF_EVOLUTION_TOOLS,
         speed: input.speed,
+        signal: hooks?.signal,
         onDelta: (delta) => {
+          stepStreamed = true;
           emit({ seq: 0, event: "run.delta", threadId, runId, delta });
+          hooks?.onEvent?.("delta", { threadId, runId, delta });
         },
       });
       lastProvider = completion.provider;
@@ -232,6 +254,10 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
         break;
       }
 
+      if (stepStreamed) {
+        hooks?.onEvent?.("delta_reset", { threadId, runId });
+      }
+
       conversation.push({
         role: "assistant",
         content: completion.text,
@@ -239,6 +265,8 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       });
 
       for (const tc of completion.toolCalls) {
+        if (hooks?.signal?.aborted) break;
+        hooks?.onEvent?.("status", { phase: "tool", label: `调用 ${tc.name}…` });
         let toolOutput: unknown;
         try {
           const execRes = executeSelfEvolutionTool(tc, {
@@ -246,7 +274,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
             vault,
             store,
             getDashboard,
-            emit,
+            emit: emitAndStream,
           });
           toolOutput = execRes.output;
           const toolItem = store.appendTurnItem({
@@ -256,7 +284,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
             summary: execRes.summary,
             citations: execRes.citations,
           });
-          emit(toolItem.event);
+          emitAndStream(toolItem.event);
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
           toolOutput = { error: errMsg };
@@ -267,7 +295,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
             summary: `Tool error: ${errMsg}`,
             citations: [],
           });
-          emit(toolItem.event);
+          emitAndStream(toolItem.event);
         }
 
         conversation.push({
@@ -280,7 +308,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     }
 
     if (!finalText) {
-      finalText = "已完成工具调用（请查看上方工具记录）。";
+      finalText = hooks?.signal?.aborted ? "（已停止生成）" : "已完成工具调用（请查看上方工具记录）。";
     }
 
     const assistantCreated = store.appendTurnItem({
@@ -289,7 +317,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       role: "assistant",
       text: finalText,
     });
-    emit(assistantCreated.event);
+    emitAndStream(assistantCreated.event);
 
     const result = {
       userItem: userCreated.item,
@@ -297,7 +325,8 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       provider: lastProvider,
       model: lastModel,
     };
-    if (input.clientRequestId) store.saveIdempotent(input.clientRequestId, result);
+    if (input.clientRequestId && !hooks?.signal?.aborted) store.saveIdempotent(input.clientRequestId, result);
+    hooks?.onEvent?.("done", result);
     return result;
   };
 
@@ -390,6 +419,69 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
+  });
+
+  app.post("/v1/threads/:id/messages/stream", async (c) => {
+    const id = c.req.param("id");
+    const body = SendMessageRequestSchema.parse(await c.req.json());
+    if (!store.getThread(id)) return c.json({ error: "thread_not_found" }, 404);
+
+    const encoder = new TextEncoder();
+    const abortController = new AbortController();
+    const reqSignal = c.req.raw.signal;
+    if (reqSignal) {
+      if (reqSignal.aborted) abortController.abort();
+      else reqSignal.addEventListener("abort", () => abortController.abort(), { once: true });
+    }
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let closed = false;
+        const send = (event: string, data: unknown) => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+          } catch {
+            closed = true;
+          }
+        };
+        const close = () => {
+          if (closed) return;
+          closed = true;
+          try {
+            controller.close();
+          } catch {
+            // already closed
+          }
+        };
+
+        void handleThreadMessage(id, body, {
+          signal: abortController.signal,
+          onEvent: (event, data) => send(event, data),
+        })
+          .catch((err) => {
+            if (!abortController.signal.aborted) {
+              send("error", { error: err instanceof Error ? err.message : String(err) });
+            }
+          })
+          .finally(() => {
+            close();
+          });
+      },
+      cancel() {
+        abortController.abort();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      },
+    });
   });
 
   app.post("/v1/checkin", async (c) => {

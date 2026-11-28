@@ -87,6 +87,21 @@ describe("@life-agent/server integration", () => {
     expect(events.some((e) => e.event === "run.delta")).toBe(true);
     expect(events.some((e) => e.event === "item.created")).toBe(true);
 
+    // 2b. SSE streaming endpoint returns text/event-stream with delta, item, and done events
+    const sseRes = await app.request("/v1/threads/thread_chat/messages/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "流式测试", speed: "fast" }),
+    });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+    const sseText = await sseRes.text();
+    expect(sseText).toContain("event: status");
+    expect(sseText).toContain("event: delta");
+    expect(sseText).toContain("教练反馈：");
+    expect(sseText).toContain("event: item");
+    expect(sseText).toContain("event: done");
+
     // 3. Create decision -> review with principle upgrade -> approve diff
     const decRes = await app.request("/v1/decisions", {
       method: "POST",

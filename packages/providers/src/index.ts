@@ -31,6 +31,7 @@ export interface CompletionRequest {
   tools?: ToolDefinition[];
   speed: ProviderSpeed;
   onDelta?: (delta: string) => void;
+  signal?: AbortSignal;
 }
 
 export interface CompletionResult {
@@ -85,6 +86,57 @@ function isLoopbackUrl(url: string): boolean {
     return parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
   } catch {
     return false;
+  }
+}
+
+async function consumeSseLines(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (eventName: string | null, data: string) => void,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let currentEvent: string | null = null;
+  let dataLines: string[] = [];
+
+  const flush = () => {
+    if (dataLines.length > 0) {
+      onEvent(currentEvent, dataLines.join("\n"));
+      dataLines = [];
+    }
+    currentEvent = null;
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx = buffer.indexOf("\n");
+      while (idx !== -1) {
+        const line = buffer.slice(0, idx).replace(/\r$/, "");
+        buffer = buffer.slice(idx + 1);
+        if (line === "") {
+          flush();
+        } else if (line.startsWith(":")) {
+          // SSE keepalive comment
+        } else if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+        idx = buffer.indexOf("\n");
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const raw of buffer.split(/\r?\n/)) {
+        if (raw.startsWith("data:")) dataLines.push(raw.slice(5).trimStart());
+      }
+    }
+    flush();
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -232,10 +284,12 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
       }
     }
 
+    const wantStream = Boolean(req.onDelta);
     const body: Record<string, unknown> = {
       model,
       temperature: 0.3,
       messages,
+      ...(wantStream ? { stream: true } : {}),
     };
     if (req.tools && req.tools.length > 0) {
       body.tools = req.tools.map((t) => ({
@@ -252,10 +306,72 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
       method: "POST",
       headers,
       body: JSON.stringify(body),
+      signal: req.signal,
     });
     if (!res.ok) {
       throw new Error(`OpenAI-compatible request failed (${res.status}): ${await res.text()}`);
     }
+
+    const contentType = res.headers?.get?.("content-type") || "";
+    if (wantStream && res.body && contentType.includes("text/event-stream")) {
+      let fullText = "";
+      const streamedTools = new Map<number, { id: string; name: string; argsRaw: string }>();
+
+      await consumeSseLines(res.body, (_ev, data) => {
+        if (!data || data === "[DONE]") return;
+        let chunk: {
+          choices?: Array<{
+            delta?: {
+              content?: string | null;
+              tool_calls?: Array<{
+                index?: number;
+                id?: string;
+                function?: { name?: string; arguments?: string };
+              }>;
+            };
+          }>;
+        };
+        try {
+          chunk = JSON.parse(data);
+        } catch {
+          return;
+        }
+        const delta = chunk.choices?.[0]?.delta;
+        if (!delta) return;
+        if (delta.content) {
+          fullText += delta.content;
+          req.onDelta?.(delta.content);
+        }
+        if (delta.tool_calls) {
+          for (const tc of delta.tool_calls) {
+            const idx = tc.index ?? 0;
+            const prev = streamedTools.get(idx) ?? {
+              id: tc.id || `oa_${idx + 1}`,
+              name: "",
+              argsRaw: "",
+            };
+            if (tc.id) prev.id = tc.id;
+            if (tc.function?.name) prev.name += tc.function.name;
+            if (tc.function?.arguments) prev.argsRaw += tc.function.arguments;
+            streamedTools.set(idx, prev);
+          }
+        }
+      });
+
+      const toolCalls: ToolCall[] = [];
+      for (const [, tc] of [...streamedTools.entries()].sort((a, b) => a[0] - b[0])) {
+        if (!tc.name) continue;
+        let args: Record<string, unknown> = {};
+        try {
+          args = tc.argsRaw ? (JSON.parse(tc.argsRaw) as Record<string, unknown>) : {};
+        } catch {
+          args = {};
+        }
+        toolCalls.push({ id: tc.id, name: tc.name, arguments: args });
+      }
+      return { text: fullText.trim(), toolCalls, provider: "openai-compat", model };
+    }
+
     const data = (await res.json()) as {
       choices?: Array<{
         message?: {
@@ -332,8 +448,13 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
       ];
     }
 
-    const keyQuery = this.geminiKey ? `?key=${encodeURIComponent(this.geminiKey)}` : "";
-    const url = `${this.geminiBaseUrl}/models/${encodeURIComponent(model)}:generateContent${keyQuery}`;
+    const wantStream = Boolean(req.onDelta);
+    const params = new URLSearchParams();
+    if (this.geminiKey) params.set("key", this.geminiKey);
+    if (wantStream) params.set("alt", "sse");
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    const endpoint = wantStream ? "streamGenerateContent" : "generateContent";
+    const url = `${this.geminiBaseUrl}/models/${encodeURIComponent(model)}:${endpoint}${qs}`;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (this.geminiKey) headers["x-goog-api-key"] = this.geminiKey;
 
@@ -341,10 +462,47 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
       method: "POST",
       headers,
       body: JSON.stringify(body),
+      signal: req.signal,
     });
     if (!res.ok) {
       throw new Error(`Gemini API request failed (${res.status}): ${await res.text()}`);
     }
+
+    const contentType = res.headers?.get?.("content-type") || "";
+    if (wantStream && res.body && contentType.includes("text/event-stream")) {
+      let fullText = "";
+      const toolCalls: ToolCall[] = [];
+      await consumeSseLines(res.body, (_ev, data) => {
+        if (!data || data === "[DONE]") return;
+        let payload: {
+          candidates?: Array<{
+            content?: {
+              parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }>;
+            };
+          }>;
+        };
+        try {
+          payload = JSON.parse(data);
+        } catch {
+          return;
+        }
+        for (const part of payload.candidates?.[0]?.content?.parts ?? []) {
+          if (part.text) {
+            fullText += part.text;
+            req.onDelta?.(part.text);
+          }
+          if (part.functionCall?.name) {
+            toolCalls.push({
+              id: `gem_${toolCalls.length + 1}`,
+              name: part.functionCall.name,
+              arguments: part.functionCall.args ?? {},
+            });
+          }
+        }
+      });
+      return { text: fullText.trim(), toolCalls, provider: "gemini-api", model };
+    }
+
     const payload = (await res.json()) as {
       candidates?: Array<{
         content?: {
@@ -390,11 +548,13 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
       }
     }
 
+    const wantStream = Boolean(req.onDelta);
     const body: Record<string, unknown> = {
       model,
       max_tokens: 1800,
       system: req.systemPrompt,
       messages,
+      ...(wantStream ? { stream: true } : {}),
     };
     if (req.tools && req.tools.length > 0) {
       body.tools = req.tools.map((t) => ({
@@ -412,10 +572,60 @@ export class TwoSpeedProviderRouter implements ProviderAdapter {
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify(body),
+      signal: req.signal,
     });
     if (!res.ok) {
       throw new Error(`Anthropic request failed (${res.status}): ${await res.text()}`);
     }
+
+    const contentType = res.headers?.get?.("content-type") || "";
+    if (wantStream && res.body && contentType.includes("text/event-stream")) {
+      let fullText = "";
+      const streamedTools = new Map<number, { id: string; name: string; argsRaw: string }>();
+      await consumeSseLines(res.body, (_ev, data) => {
+        if (!data || data === "[DONE]") return;
+        let ev: {
+          type?: string;
+          index?: number;
+          content_block?: { type?: string; id?: string; name?: string };
+          delta?: { type?: string; text?: string; partial_json?: string };
+        };
+        try {
+          ev = JSON.parse(data);
+        } catch {
+          return;
+        }
+        if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
+          streamedTools.set(ev.index ?? 0, {
+            id: ev.content_block.id || `ant_${(ev.index ?? 0) + 1}`,
+            name: ev.content_block.name || "",
+            argsRaw: "",
+          });
+        } else if (ev.type === "content_block_delta") {
+          if (ev.delta?.type === "text_delta" && ev.delta.text) {
+            fullText += ev.delta.text;
+            req.onDelta?.(ev.delta.text);
+          } else if (ev.delta?.type === "input_json_delta" && ev.delta.partial_json) {
+            const prev = streamedTools.get(ev.index ?? 0);
+            if (prev) prev.argsRaw += ev.delta.partial_json;
+          }
+        }
+      });
+
+      const toolCalls: ToolCall[] = [];
+      for (const [, tc] of [...streamedTools.entries()].sort((a, b) => a[0] - b[0])) {
+        if (!tc.name) continue;
+        let args: Record<string, unknown> = {};
+        try {
+          args = tc.argsRaw ? (JSON.parse(tc.argsRaw) as Record<string, unknown>) : {};
+        } catch {
+          args = {};
+        }
+        toolCalls.push({ id: tc.id, name: tc.name, arguments: args });
+      }
+      return { text: fullText.trim(), toolCalls, provider: "anthropic", model };
+    }
+
     const payload = (await res.json()) as {
       content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
     };
