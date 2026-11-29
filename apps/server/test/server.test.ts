@@ -346,10 +346,14 @@ describe("@life-agent/server integration", () => {
     fs.writeFileSync(path.join(root, "okr/current.md"), "## O1：Test\n", "utf8");
 
     let calls = 0;
+    let sawApprovedOutputInHistory = false;
     const computerProvider: ProviderAdapter = {
       name: "comp-coach",
       async complete(req) {
         calls += 1;
+        if (req.messages.some((m) => m.content.includes("pi-agent-ok"))) {
+          sawApprovedOutputInHistory = true;
+        }
         const last = req.messages[req.messages.length - 1] as ChatMessage;
         if (calls === 1 && last.role === "user") {
           return {
@@ -414,6 +418,15 @@ describe("@life-agent/server integration", () => {
     expect(approveJson.action.status).toBe("approved");
     expect(approveJson.action.exitCode).toBe(0);
     expect(approveJson.action.output).toContain("pi-agent-ok");
+
+    // Next turn in the same thread must automatically receive the approved command's output
+    const followUp = await app.request("/v1/threads/thread_chat/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "审批过了", speed: "fast" }),
+    });
+    expect(followUp.status).toBe(200);
+    expect(sawApprovedOutputInHistory).toBe(true);
     store.close();
   });
 

@@ -89,10 +89,10 @@ export function validateSafeCommand(command: string): { ok: true } | { ok: false
 
 export function checkToolCallSafety(toolName: string, args: unknown): { block?: boolean; reason?: string } | undefined {
   const obj = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
-  if (toolName === "open_local_target") {
-    const target = String(obj.target ?? "").trim();
-    if (/(^|\/)(tmp|\.env|\.ssh)(\/|$)/i.test(target) || /\.(key|pem)$/i.test(target)) {
-      return { block: true, reason: `Blocked opening sensitive path: ${target}` };
+  if (toolName === "open_local_target" || toolName === "list_local_dir") {
+    const target = String(obj.target ?? obj.path ?? "").trim();
+    if (/(^|\/)(tmp|\.env|\.ssh|\.gnupg|\.aws)(\/|$)/i.test(target) || /\.(key|pem)$/i.test(target)) {
+      return { block: true, reason: `Blocked accessing sensitive path: ${target}` };
     }
   }
   if (toolName === "propose_computer_action") {
@@ -101,6 +101,68 @@ export function checkToolCallSafety(toolName: string, args: unknown): { block?: 
     if (!check.ok) return { block: true, reason: check.reason };
   }
   return undefined;
+}
+
+/**
+ * Resolves user-friendly local paths on macOS, including smart CloudStorage fallback
+ * (e.g. ~/Dropbox/visa/hk -> ~/Library/CloudStorage/Dropbox/visa/hk) and case-insensitive segment matching.
+ */
+export function resolveSmartLocalPath(rawInput: string, vaultRoot: string): { resolved: string; note?: string } {
+  const home = os.homedir();
+  const expanded = rawInput.startsWith("~/")
+    ? path.join(home, rawInput.slice(2))
+    : rawInput === "~"
+      ? home
+      : path.isAbsolute(rawInput)
+        ? rawInput
+        : path.resolve(vaultRoot, rawInput);
+
+  const dropboxPrefix = path.join(home, "Dropbox");
+  const cloudDropbox = path.join(home, "Library", "CloudStorage", "Dropbox");
+
+  const resolveCaseInsensitive = (baseDir: string, relSegments: string[]): string | null => {
+    if (!fs.existsSync(baseDir)) return null;
+    let cur = baseDir;
+    for (const seg of relSegments) {
+      if (!seg) continue;
+      const direct = path.join(cur, seg);
+      if (fs.existsSync(direct)) {
+        cur = direct;
+        continue;
+      }
+      try {
+        const entries = fs.readdirSync(cur);
+        const match = entries.find((e) => e.toLowerCase() === seg.toLowerCase());
+        if (!match) return null;
+        cur = path.join(cur, match);
+      } catch {
+        return null;
+      }
+    }
+    return cur;
+  };
+
+  // 1. Prefer live macOS File Provider Dropbox (~/Library/CloudStorage/Dropbox) over legacy ~/Dropbox
+  if ((expanded === dropboxPrefix || expanded.startsWith(dropboxPrefix + path.sep)) && fs.existsSync(cloudDropbox)) {
+    const rel = path.relative(dropboxPrefix, expanded).split(path.sep).filter(Boolean);
+    const found = resolveCaseInsensitive(cloudDropbox, rel);
+    if (found) {
+      return { resolved: found, note: "Resolved via live macOS ~/Library/CloudStorage/Dropbox" };
+    }
+  }
+
+  if (fs.existsSync(expanded)) return { resolved: expanded };
+
+  // 2. Try case-insensitive match from home directory
+  if (expanded.startsWith(home + path.sep)) {
+    const rel = path.relative(home, expanded).split(path.sep).filter(Boolean);
+    const found = resolveCaseInsensitive(home, rel);
+    if (found) {
+      return { resolved: found, note: "Resolved via case-insensitive path match" };
+    }
+  }
+
+  return { resolved: expanded };
 }
 
 export function executeApprovedComputerAction(action: PendingComputerAction): { exitCode: number; output: string } {
@@ -365,6 +427,100 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
     },
   };
 
+  const listLocalDir: AgentTool<any, ToolAuditDetails> = {
+    name: "list_local_dir",
+    label: "List Local Directory",
+    description:
+      "Tier A (read-only): list filenames and subdirectories in a local folder (automatically resolves macOS ~/Dropbox -> ~/Library/CloudStorage/Dropbox and case-insensitive folder names). Never reads file contents or touches sensitive folders.",
+    parameters: Type.Object({
+      path: Type.String({ description: "Local directory path (e.g. ~/Dropbox/visa/hk or relative to vault)" }),
+      maxDepth: Type.Optional(Type.Number({ description: "Max recursion depth (1-3, default 2)" })),
+    }),
+    execute: async (_id, params) => {
+      const rawPath = String(params?.path ?? "").trim();
+      if (!rawPath) throw new Error("path is required");
+      const maxDepth = Math.min(3, Math.max(1, Number(params?.maxDepth ?? 2)));
+      const { resolved, note } = resolveSmartLocalPath(rawPath, ctx.vault.root);
+
+      if (!fs.existsSync(resolved)) {
+        // Walk down from ~/Library/CloudStorage/Dropbox (or nearest existing ancestor) as far as matches exist
+        const home = os.homedir();
+        const cloudDropbox = path.join(home, "Library", "CloudStorage", "Dropbox");
+        let probe = path.dirname(resolved);
+        if (rawPath.startsWith("~/Dropbox") && fs.existsSync(cloudDropbox)) {
+          probe = cloudDropbox;
+          const relParts = rawPath.slice("~/Dropbox".length).split("/").filter(Boolean);
+          for (const seg of relParts) {
+            try {
+              const match = fs.readdirSync(probe).find((e) => e.toLowerCase() === seg.toLowerCase());
+              if (!match) break;
+              const next = path.join(probe, match);
+              if (fs.statSync(next).isDirectory()) probe = next;
+              else break;
+            } catch {
+              break;
+            }
+          }
+        } else {
+          while (probe && probe !== path.dirname(probe) && !fs.existsSync(probe)) {
+            probe = path.dirname(probe);
+          }
+        }
+        let siblings: string[] = [];
+        try {
+          if (probe && fs.existsSync(probe)) {
+            siblings = fs.readdirSync(probe).filter((e) => !e.startsWith(".")).slice(0, 40);
+          }
+        } catch {
+          // ignore
+        }
+        return okResult(
+          { exists: false, requested: rawPath, resolved, nearestExistingDir: probe, entriesInNearestDir: siblings },
+          `Directory not found: ${rawPath} (nearest: ${probe} with ${siblings.length} entries)`,
+        );
+      }
+
+      const entries: Array<{ path: string; kind: "dir" | "file"; size?: number; mtime?: string }> = [];
+      const walk = (dir: string, relPrefix: string, depth: number) => {
+        if (depth > maxDepth || entries.length >= 120) return;
+        let items: fs.Dirent[];
+        try {
+          items = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const it of items.sort((a, b) => a.name.localeCompare(b.name))) {
+          if (entries.length >= 120) break;
+          if (it.name.startsWith(".")) continue;
+          if (/^(tmp|\.env|\.ssh)$/i.test(it.name) || /\.(key|pem)$/i.test(it.name)) continue;
+          const rel = relPrefix ? `${relPrefix}/${it.name}` : it.name;
+          const full = path.join(dir, it.name);
+          if (it.isDirectory()) {
+            entries.push({ path: `${rel}/`, kind: "dir" });
+            if (depth < maxDepth) walk(full, rel, depth + 1);
+          } else {
+            let size: number | undefined;
+            let mtime: string | undefined;
+            try {
+              const st = fs.statSync(full);
+              size = st.size;
+              mtime = st.mtime.toISOString().slice(0, 10);
+            } catch {
+              // ignore
+            }
+            entries.push({ path: rel, kind: "file", size, mtime });
+          }
+        }
+      };
+
+      walk(resolved, "", 1);
+      return okResult(
+        { exists: true, requested: rawPath, resolved, note, count: entries.length, entries },
+        `Listed ${resolved} (${entries.length} entries${note ? `, ${note}` : ""})`,
+      );
+    },
+  };
+
   const openLocalTarget: AgentTool<any, ToolAuditDetails> = {
     name: "open_local_target",
     label: "Open App / File / URL",
@@ -388,15 +544,11 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
       } else if (kind === "url" || /^https?:\/\//i.test(raw)) {
         args = [raw];
       } else {
-        const expanded = raw.startsWith("~/")
-          ? path.join(os.homedir(), raw.slice(2))
-          : path.isAbsolute(raw)
-            ? raw
-            : path.resolve(ctx.vault.root, raw);
-        if (!fs.existsSync(expanded)) {
-          throw new Error(`Path does not exist: ${expanded}`);
+        const { resolved } = resolveSmartLocalPath(raw, ctx.vault.root);
+        if (!fs.existsSync(resolved)) {
+          throw new Error(`Path does not exist: ${resolved}`);
         }
-        args = [expanded];
+        args = [resolved];
       }
       execFileSync("open", args, { timeout: 5000, stdio: "ignore" });
       return okResult({ ok: true, opened: raw }, `Opened ${raw}`);
@@ -652,6 +804,7 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
     createDecision,
     proposeIdentityUpgrade,
     getMacContext,
+    listLocalDir,
     openLocalTarget,
     copyToClipboard,
     sendMacNotification,

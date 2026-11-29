@@ -306,14 +306,32 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     };
 
     // Load prior multi-turn conversation history BEFORE appending the new user message
-    const existingItems = store.listThreadItems(threadId, 60);
-    const historyMessages = existingItems
-      .filter((it): it is Extract<typeof it, { type: "message" }> => it.type === "message")
-      .slice(-16)
-      .map((it) => ({ role: it.role, text: it.text }));
+    // Include resolved Computer Action / Diff Approval outcomes so the agent sees what the user just approved!
+    const existingItems = store.listThreadItems(threadId, 80);
+    const historyMessages: Array<{ role: "user" | "assistant"; text: string }> = [];
+    for (const it of existingItems) {
+      if (it.type === "message") {
+        historyMessages.push({ role: it.role, text: it.text });
+      } else if (it.type === "widget" && it.widget === "command_approval") {
+        const p = it.payload as Partial<PendingComputerAction>;
+        if (p.status === "approved" || p.status === "rejected") {
+          const summary =
+            p.status === "approved"
+              ? `[User Approved & Executed Computer Action ${p.id ?? ""}]\nCommand: ${p.command ?? ""}\nExit Code: ${p.exitCode ?? "unknown"}\nOutput:\n${String(p.output ?? "(no output)").slice(0, 2000)}`
+              : `[User Rejected Computer Action ${p.id ?? ""}]\nCommand: ${p.command ?? ""}`;
+          historyMessages.push({ role: "user", text: summary });
+        }
+      } else if (it.type === "approval" && (it.status === "approved" || it.status === "rejected")) {
+        historyMessages.push({
+          role: "user",
+          text: `[User ${it.status} DiffApproval for ${it.path}${it.commitSha ? ` (commit ${it.commitSha})` : ""}: ${it.reason}]`,
+        });
+      }
+    }
+    const recentHistory = historyMessages.slice(-18);
 
     // Auto-title generic sessions from the first user prompt
-    if (historyMessages.length === 0 && /^(Session \d|New Session)/.test(thread.title)) {
+    if (recentHistory.length === 0 && /^(Session \d|New Session)/.test(thread.title)) {
       const autoTitle = input.text.replace(/\s+/g, " ").trim().slice(0, 32);
       if (autoTitle) store.renameThread(threadId, autoTitle);
     }
@@ -342,7 +360,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       "Reply concisely in Simplified Chinese Markdown unless the user explicitly asks for English.",
       "Use your tools actively:",
       "- Vault & Mirror: `get_mirror_snapshot`, `search_vault`, `read_vault_file`, `record_checkin`, `lock_commitment` (lock today's single Main Output), `resolve_commitment` (mark done/deferred/killed + set tomorrowMainOutput), `create_decision`, `propose_identity_upgrade` (for protected `profile/*` or `okr/current.md`).",
-      "- Computer Control (macOS): Tier A `get_mac_context`; Tier B `open_local_target`, `copy_to_clipboard`, `send_mac_notification`; Tier C `propose_computer_action` (shell/AppleScript — always emits an inline 1-click Approval Card, never runs silently).",
+      "- Computer Control (macOS): Tier A `get_mac_context`, `list_local_dir` (read-only directory listing with smart ~/Dropbox -> ~/Library/CloudStorage/Dropbox fallback); Tier B `open_local_target`, `copy_to_clipboard`, `send_mac_notification`; Tier C `propose_computer_action` (shell/AppleScript — always emits an inline 1-click Approval Card, never runs silently).",
       "Never fabricate streaks, counts, file edits, or command outputs — execute or propose the tool first, then answer concisely with evidence.",
       `Today: ${today} (${dashboard.weekday})`,
       `Active Commitment: ${commitmentSummary}`,
@@ -367,7 +385,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
 
     const piRes = await runPiAgentTurn({
       systemPrompt,
-      history: historyMessages,
+      history: recentHistory,
       userText: expanded.prompt,
       tools,
       speed: effectiveSpeed,
