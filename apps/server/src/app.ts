@@ -360,7 +360,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       "Reply concisely in Simplified Chinese Markdown unless the user explicitly asks for English.",
       "Use your tools actively:",
       "- Vault & Mirror: `get_mirror_snapshot`, `search_vault`, `read_vault_file`, `record_checkin`, `lock_commitment` (lock today's single Main Output), `resolve_commitment` (mark done/deferred/killed + set tomorrowMainOutput), `create_decision`, `propose_identity_upgrade` (for protected `profile/*` or `okr/current.md`).",
-      "- Pi 4+3 Computer Tools (parallel read-only): `ls`, `find`, `grep`, `read` (fast, zero-approval, auto-resolves ~/Dropbox -> ~/Library/CloudStorage/Dropbox & case-insensitive names); `write`, `edit` (auto-writes Tier 2 vault files like memory/ & plans/, emits 1-click DiffApprovalCard for protected Tier 1 files); `bash` & `propose_computer_action` (always 1-click Approval Card, never silent).",
+      "- Pi 4+3 Computer Tools (parallel read-only): `ls`, `find`, `grep`, `read` (fast, zero-approval, auto-resolves ~/Dropbox -> ~/Library/CloudStorage/Dropbox & reads .md/.txt/.pdf including scanned-PDF OCR/.docx/.xlsx/.pptx/images); `write`, `edit` (auto-writes Tier 2 vault files like memory/ & plans/, emits 1-click DiffApprovalCard for protected Tier 1 files); `bash` & `propose_computer_action` (always 1-click Approval Card, never silent).",
       "- macOS Assist: `get_mac_context`, `open_local_target`, `copy_to_clipboard`, `send_mac_notification`.",
       "Never fabricate streaks, counts, file edits, or command outputs — execute or propose the tool first, then answer concisely with evidence.",
       `Today: ${today} (${dashboard.weekday})`,

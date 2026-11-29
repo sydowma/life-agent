@@ -7,6 +7,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 import { formatDateISO, type RuntimeStore, type VaultDriver } from "@life-agent/core";
 import type { EvidenceCitation, MirrorDashboard, ServerEvent } from "@life-agent/protocol";
+import { extractRichDocument, isRichDocumentExt } from "./doc-reader.js";
 
 export interface ToolExecutionContext {
   threadId: string;
@@ -665,7 +666,7 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
     name: "read",
     label: "Read File",
     description:
-      "Pi read tool (Tier A, read-only): read a local text/Markdown/code file with optional 1-based line offset & limit. Resolves ~/Dropbox -> ~/Library/CloudStorage/Dropbox automatically. Blocks sensitive/secret files.",
+      "Pi read tool (Tier A, read-only): read local text/Markdown/code/CSV/JSON files AND rich documents (.pdf including scanned-PDF local OCR, .docx/.doc/.rtf, .xlsx, .pptx, and .png/.jpg/.heic images via on-device macOS Vision OCR) with optional 1-based line offset & limit. Resolves ~/Dropbox -> ~/Library/CloudStorage/Dropbox automatically. Blocks sensitive/secret files.",
     parameters: Type.Object({
       path: Type.String({ description: "File path (relative to vault or absolute / ~/...)" }),
       offset: Type.Optional(Type.Number({ description: "1-based starting line number (default 1)" })),
@@ -680,9 +681,40 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
         throw new Error(`File not found: ${resolved}`);
       }
       const stat = fs.statSync(resolved);
-      if (stat.size > 1_500_000) {
-        throw new Error(`File too large for direct text read (${Math.round(stat.size / 1024)} KB): ${resolved}`);
+      const isRich = isRichDocumentExt(resolved);
+      const maxBytes = isRich ? 25_000_000 : 1_500_000;
+      if (stat.size > maxBytes) {
+        throw new Error(`File too large to read (${Math.round(stat.size / 1024)} KB): ${resolved}`);
       }
+
+      const start = Math.max(1, Number(params?.offset ?? 1));
+      const limit = Math.min(500, Math.max(1, Number(params?.limit ?? 200)));
+      const vaultCheck = isInsideVault(resolved);
+
+      if (isRich) {
+        const doc = extractRichDocument(resolved);
+        if (doc) {
+          const lines = doc.text.split(/\r?\n/);
+          const slice = lines.slice(start - 1, start - 1 + limit);
+          const numbered = slice.map((l, i) => `${start + i}: ${l}`).join("\n");
+          return okResult(
+            {
+              path: resolved,
+              note,
+              format: doc.format,
+              pages: doc.pages,
+              ocrUsed: doc.ocrUsed,
+              totalLines: lines.length,
+              fromLine: start,
+              toLine: start + slice.length - 1,
+              truncated: start - 1 + slice.length < lines.length,
+              content: numbered.slice(0, 16000),
+            },
+            `Read ${doc.format} ${vaultCheck.inside ? vaultCheck.rel : path.basename(resolved)}${doc.pages ? ` (${doc.pages}p)` : ""} (L${start}-${start + slice.length - 1}/${lines.length})`,
+          );
+        }
+      }
+
       const buf = fs.readFileSync(resolved);
       if (buf.subarray(0, 2048).includes(0)) {
         return okResult(
@@ -691,11 +723,8 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
         );
       }
       const lines = buf.toString("utf8").split(/\r?\n/);
-      const start = Math.max(1, Number(params?.offset ?? 1));
-      const limit = Math.min(500, Math.max(1, Number(params?.limit ?? 200)));
       const slice = lines.slice(start - 1, start - 1 + limit);
       const numbered = slice.map((l, i) => `${start + i}: ${l}`).join("\n");
-      const vaultCheck = isInsideVault(resolved);
       const citations: EvidenceCitation[] = vaultCheck.inside
         ? [{ source: "life-vault", path: vaultCheck.rel, line: start, snippet: slice.slice(0, 2).join(" ").slice(0, 120) }]
         : [];

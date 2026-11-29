@@ -608,4 +608,66 @@ describe("@life-agent/server integration", () => {
     expect(items.some((i) => i.type === "approval" && i.path === "profile/values.md")).toBe(true);
     store.close();
   });
+
+  it("extracts text from real PDF documents via Pi read tool", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "life-agent-pdf-"));
+    tmpDirs.push(root);
+    fs.mkdirSync(path.join(root, "profile"), { recursive: true });
+    fs.mkdirSync(path.join(root, "okr"), { recursive: true });
+    fs.mkdirSync(path.join(root, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(root, "profile/values.md"), "# Values\n", "utf8");
+    fs.writeFileSync(path.join(root, "okr/current.md"), "## O1：HK\n", "utf8");
+
+    const pdfPath = path.join(root, "sample-visa.pdf");
+    execFileSync(
+      "python3",
+      [
+        "-c",
+        `import fitz, sys; doc=fitz.open(); p=doc.new_page(); p.insert_text((72, 72), "HK ASMPT Visa Timeline 2026"); doc.save(sys.argv[1])`,
+        pdfPath,
+      ],
+      { stdio: "pipe" },
+    );
+
+    let extractedToolText = "";
+    let step = 0;
+    const pdfProvider: ProviderAdapter = {
+      name: "pdf-coach",
+      async complete(req) {
+        step += 1;
+        for (const m of req.messages) {
+          if (m.role === "tool" && m.toolName === "read") extractedToolText = m.content;
+        }
+        if (step === 1) {
+          return {
+            text: "",
+            toolCalls: [{ id: "p1", name: "read", arguments: { path: pdfPath } }],
+            provider: "pdf-coach",
+            model: "fast",
+          };
+        }
+        return { text: "已读取 PDF 内容。", toolCalls: [], provider: "pdf-coach", model: "fast" };
+      },
+    };
+
+    const vault = new VaultDriver(root);
+    const store = new RuntimeStore(path.join(root, ".state"));
+    const { app } = createLifeAgentRuntime({
+      vault,
+      store,
+      provider: pdfProvider,
+      enableCalendar: false,
+      enableNotifications: false,
+      gitRepoDirs: [],
+    });
+
+    const res = await app.request("/v1/threads/thread_chat/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "读一下 sample-visa.pdf", speed: "fast" }),
+    });
+    expect(res.status).toBe(200);
+    expect(extractedToolText).toContain("HK ASMPT Visa Timeline 2026");
+    store.close();
+  });
 });
