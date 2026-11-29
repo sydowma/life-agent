@@ -21,6 +21,21 @@ const STARTERS = [
   "帮我看下当前 Mac 状态并检查我最近 7 天有没有偏离 O1",
 ];
 
+const SHORTCUTS: Array<{ keys: string; desc: string }> = [
+  { keys: "⌥↑ / ⌥↓  or  ⌘⇧↑ / ⌘⇧↓", desc: "跳到上一个 / 下一个 Prompt" },
+  { keys: "↑ / ↓（空输入框）", desc: "回溯上一条 / 下一条已发 Prompt 文本" },
+  { keys: "⌘⇧J", desc: "跳回对话最底部" },
+  { keys: "⌘L  or  /", desc: "聚焦输入框" },
+  { keys: "⌘N", desc: "新建会话" },
+  { keys: "⌘[ / ⌘]", desc: "切换到上一个 / 下一个会话" },
+  { keys: "⌘K", desc: "打开 / 搜索 Obsidian Vault 知识库" },
+  { keys: "⌘⇧D", desc: "切换 Fast / Deep 模型" },
+  { keys: "⌘⇧T", desc: "切换深色 / 浅色主题" },
+  { keys: "Esc", desc: "停止生成 / 关闭抽屉与弹窗" },
+  { keys: "⌘/", desc: "显示 / 隐藏快捷键列表" },
+  { keys: "⌘⇧L（全局）", desc: "呼出 / 隐藏桌面端窗口" },
+];
+
 function formatShortTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
@@ -202,6 +217,16 @@ export function App() {
   const [activeVaultFile, setActiveVaultFile] = useState<{ path: string; content: string } | null>(null);
   const [vaultLoading, setVaultLoading] = useState<boolean>(false);
 
+  // Keyboard navigation & prompt jump state
+  const [shortcutsOpen, setShortcutsOpen] = useState<boolean>(false);
+  const [highlightedPromptId, setHighlightedPromptId] = useState<string | null>(null);
+  const promptJumpIdxRef = useRef<number>(-1);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const historyIdxRef = useRef<number>(-1);
+  const draftBackupRef = useRef<string>("");
+  const vaultSearchRef = useRef<HTMLInputElement | null>(null);
+  const promptNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+
   const loadVaultFiles = async () => {
     const res = await api.vaultFiles();
     setVaultFiles(res.files);
@@ -266,6 +291,9 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    promptJumpIdxRef.current = -1;
+    historyIdxRef.current = -1;
+    setHighlightedPromptId(null);
     if (!activeId) {
       setItems([]);
       return;
@@ -417,10 +445,183 @@ export function App() {
     }
   };
 
+  const userPrompts = items.filter(
+    (it): it is Extract<TurnItem, { type: "message" }> => it.type === "message" && it.role === "user",
+  );
+
+  const jumpToUserPrompt = (direction: "prev" | "next") => {
+    if (userPrompts.length === 0) return;
+    let nextIdx: number;
+    if (promptJumpIdxRef.current === -1) {
+      nextIdx = direction === "prev" ? userPrompts.length - 1 : 0;
+    } else if (direction === "prev") {
+      nextIdx = Math.max(0, promptJumpIdxRef.current - 1);
+    } else {
+      nextIdx = Math.min(userPrompts.length - 1, promptJumpIdxRef.current + 1);
+    }
+    promptJumpIdxRef.current = nextIdx;
+    const target = userPrompts[nextIdx];
+    const node = promptNodesRef.current.get(target.id);
+    if (node) {
+      node.scrollIntoView({ behavior: "smooth", block: "center" });
+      setHighlightedPromptId(target.id);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => setHighlightedPromptId(null), 1300);
+    }
+  };
+
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      const meta = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+      const targetEl = e.target as HTMLElement | null;
+      const inEditable = Boolean(
+        targetEl && (targetEl.tagName === "INPUT" || targetEl.tagName === "TEXTAREA" || targetEl.isContentEditable),
+      );
+
+      // Jump to previous / next user prompt: Alt+Up/Down or Cmd+Shift+Up/Down
+      if ((e.altKey && !meta && !e.shiftKey) || (meta && e.shiftKey && !e.altKey)) {
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          jumpToUserPrompt("prev");
+          return;
+        }
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          jumpToUserPrompt("next");
+          return;
+        }
+      }
+
+      // Switch session: Cmd+[ / Cmd+] or Alt+Shift+Up/Down
+      if ((meta && (e.key === "[" || e.key === "]")) || (e.altKey && e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown"))) {
+        if (threads.length > 1) {
+          e.preventDefault();
+          const curIdx = threads.findIndex((t) => t.id === activeId);
+          const delta = e.key === "[" || e.key === "ArrowUp" ? -1 : 1;
+          const nextIdx = (curIdx + delta + threads.length) % threads.length;
+          setActiveId(threads[nextIdx].id);
+        }
+        return;
+      }
+
+      // New session: Cmd+N
+      if (meta && !e.shiftKey && key === "n") {
+        e.preventDefault();
+        void handleNewSession();
+        return;
+      }
+
+      // Vault drawer & quick search: Cmd+K
+      if (meta && !e.shiftKey && key === "k") {
+        e.preventDefault();
+        setVaultOpen((prev) => {
+          const next = !prev;
+          if (next) {
+            setActiveVaultFile(null);
+            if (vaultFiles.length === 0) void loadVaultFiles();
+            setTimeout(() => vaultSearchRef.current?.focus(), 40);
+          }
+          return next;
+        });
+        return;
+      }
+
+      // Focus composer: Cmd+L or "/" when not editing
+      if ((meta && !e.shiftKey && key === "l") || (!inEditable && !meta && !e.altKey && e.key === "/")) {
+        e.preventDefault();
+        setVaultOpen(false);
+        setShortcutsOpen(false);
+        inputRef.current?.focus();
+        return;
+      }
+
+      // Jump to bottom: Cmd+Shift+J
+      if (meta && e.shiftKey && key === "j") {
+        e.preventDefault();
+        promptJumpIdxRef.current = -1;
+        bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+        return;
+      }
+
+      // Toggle Fast / Deep: Cmd+Shift+D
+      if (meta && e.shiftKey && key === "d") {
+        e.preventDefault();
+        setSpeed((prev) => (prev === "fast" ? "deep" : "fast"));
+        return;
+      }
+
+      // Toggle Light / Dark theme: Cmd+Shift+T
+      if (meta && e.shiftKey && key === "t") {
+        e.preventDefault();
+        setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+        return;
+      }
+
+      // Toggle Shortcuts Cheat Sheet: Cmd+/
+      if (meta && e.key === "/") {
+        e.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+        return;
+      }
+
+      // Esc: Stop generation or close active overlays
+      if (e.key === "Escape") {
+        if (sending) {
+          e.preventDefault();
+          handleStop();
+        } else if (shortcutsOpen) {
+          setShortcutsOpen(false);
+        } else if (vaultOpen) {
+          setVaultOpen(false);
+        } else if (pairing) {
+          setPairing(null);
+        } else if (renamingId) {
+          setRenamingId(null);
+        }
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [activeId, threads, userPrompts, sending, shortcutsOpen, vaultOpen, pairing, renamingId, vaultFiles.length]);
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
+      historyIdxRef.current = -1;
+      draftBackupRef.current = "";
+      promptJumpIdxRef.current = -1;
       void sendText(input);
+      return;
+    }
+
+    // Recall previous / next prompt text when composer is empty or already cycling history
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      const el = e.currentTarget;
+      const atStart = el.selectionStart === 0 && el.selectionEnd === 0;
+      const atEnd = el.selectionStart === el.value.length && el.selectionEnd === el.value.length;
+      const isBrowsing = historyIdxRef.current !== -1;
+
+      if (e.key === "ArrowUp" && userPrompts.length > 0 && (input === "" || (isBrowsing && atStart))) {
+        e.preventDefault();
+        if (!isBrowsing) {
+          draftBackupRef.current = input;
+          historyIdxRef.current = userPrompts.length - 1;
+        } else {
+          historyIdxRef.current = Math.max(0, historyIdxRef.current - 1);
+        }
+        setInput(userPrompts[historyIdxRef.current].text);
+      } else if (e.key === "ArrowDown" && isBrowsing && (atEnd || atStart)) {
+        e.preventDefault();
+        if (historyIdxRef.current >= userPrompts.length - 1) {
+          historyIdxRef.current = -1;
+          setInput(draftBackupRef.current);
+        } else {
+          historyIdxRef.current += 1;
+          setInput(userPrompts[historyIdxRef.current].text);
+        }
+      }
     }
   };
 
@@ -532,7 +733,14 @@ export function App() {
           <div className="footer-actions">
             <button
               className="icon-btn"
-              title={theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode"}
+              title="Keyboard Shortcuts (⌘/)"
+              onClick={() => setShortcutsOpen((v) => !v)}
+            >
+              ⌘/
+            </button>
+            <button
+              className="icon-btn"
+              title={theme === "dark" ? "Switch to Light Mode (⌘⇧T)" : "Switch to Dark Mode (⌘⇧T)"}
               onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
             >
               {theme === "dark" ? "☀" : "☾"}
@@ -603,9 +811,19 @@ export function App() {
 
             {items.map((item) => {
               if (item.type === "message") {
+                const isHighlighted = item.role === "user" && highlightedPromptId === item.id;
                 return (
-                  <div key={item.id} className={`msg-row ${item.role}`}>
-                    <div className={`bubble ${item.role}`}>
+                  <div
+                    key={item.id}
+                    ref={(el) => {
+                      if (item.role === "user") {
+                        if (el) promptNodesRef.current.set(item.id, el);
+                        else promptNodesRef.current.delete(item.id);
+                      }
+                    }}
+                    className={`msg-row ${item.role}`}
+                  >
+                    <div className={`bubble ${item.role}${isHighlighted ? " prompt-jump-highlight" : ""}`}>
                       {item.role === "assistant" ? (
                         <div className="md">
                           <VaultMarkdown text={item.text} onOpenFile={(p) => void openVaultFile(p)} />
@@ -809,6 +1027,7 @@ export function App() {
             <>
               <div className="vault-search-wrap">
                 <input
+                  ref={vaultSearchRef}
                   className="vault-search"
                   placeholder="搜索 Markdown 知识库文件..."
                   value={vaultQuery}
@@ -865,6 +1084,27 @@ export function App() {
             </div>
           )}
         </aside>
+      )}
+
+      {shortcutsOpen && (
+        <div className="modal-backdrop" onClick={() => setShortcutsOpen(false)}>
+          <div className="shortcuts-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="shortcuts-head">
+              <strong>Keyboard Shortcuts</strong>
+              <button type="button" className="icon-btn" onClick={() => setShortcutsOpen(false)}>
+                ×
+              </button>
+            </div>
+            <div className="shortcuts-list">
+              {SHORTCUTS.map((s) => (
+                <div key={s.keys} className="shortcut-row">
+                  <span className="shortcut-desc">{s.desc}</span>
+                  <kbd className="shortcut-kbd">{s.keys}</kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
