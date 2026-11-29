@@ -533,6 +533,23 @@ textarea {
   font-weight: 600;
 }
 
+.checkpoint-strip {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 5px 10px;
+}
+.checkpoint-info strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
 /* Approval & Loop Cards */
 .approval-card {
   width: 100%;

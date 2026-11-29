@@ -110,11 +110,41 @@ function WidgetCard({
   widget,
   payload,
   onResolveAction,
+  onRevertCheckpoint,
 }: {
   widget: string;
   payload: Record<string, unknown>;
   onResolveAction?: (actionId: string, decision: "approve" | "reject") => void;
+  onRevertCheckpoint?: (checkpointId: string) => void;
 }) {
+  if (widget === "checkpoint") {
+    const id = String(payload.id ?? "");
+    const status = String(payload.status ?? "active");
+    const files = Array.isArray(payload.files)
+      ? (payload.files as Array<{ path?: string; existed?: boolean }>)
+      : [];
+    const fileList = files
+      .map((f) => f.path || "")
+      .filter(Boolean)
+      .slice(0, 4)
+      .join(", ");
+    return (
+      <div className="checkpoint-strip">
+        <span className="checkpoint-info">
+          ↺ <strong>Checkpoint</strong> · {files.length} file{files.length === 1 ? "" : "s"}
+          {fileList ? ` (${fileList}${files.length > 4 ? ", …" : ""})` : ""}
+        </span>
+        {status === "active" && onRevertCheckpoint ? (
+          <button type="button" className="header-btn" onClick={() => onRevertCheckpoint(id)}>
+            Undo Turn
+          </button>
+        ) : (
+          <span style={{ color: "var(--ok)", fontSize: 12 }}>✓ Reverted</span>
+        )}
+      </div>
+    );
+  }
+
   if (widget === "command_approval") {
     const id = String(payload.id ?? "");
     const kind = String(payload.kind ?? "shell");
@@ -212,6 +242,7 @@ export function App() {
   // Slide-over Vault / Obsidian Knowledge Viewer state
   const [vaultOpen, setVaultOpen] = useState<boolean>(false);
   const [vaultName, setVaultName] = useState<string>("Vault");
+  const [permissionMode, setPermissionMode] = useState<string>("bypass");
   const [vaultFiles, setVaultFiles] = useState<Array<{ path: string; source: string; size: number }>>([]);
   const [vaultQuery, setVaultQuery] = useState<string>("");
   const [activeVaultFile, setActiveVaultFile] = useState<{ path: string; content: string } | null>(null);
@@ -281,6 +312,7 @@ export function App() {
     const [h, t] = await Promise.all([api.health(), api.threads()]);
     setProvider(h.provider);
     if (h.vaultName) setVaultName(h.vaultName);
+    if (h.permissionMode) setPermissionMode(h.permissionMode);
     setThreads(t.threads);
     const nextId = preferredId ?? (t.threads.some((x) => x.id === activeId) ? activeId : t.threads[0]?.id ?? "");
     if (nextId && nextId !== activeId) setActiveId(nextId);
@@ -648,6 +680,18 @@ export function App() {
     }
   };
 
+  const handleRevertCheckpoint = async (checkpointId: string) => {
+    try {
+      await api.revertCheckpoint(checkpointId);
+      if (activeId) {
+        const res = await api.threadItems(activeId);
+        setItems(res.items);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to revert checkpoint");
+    }
+  };
+
   const activeThread = threads.find((t) => t.id === activeId);
 
   const isDesktop = Boolean(window.lifeAgentDesktop?.isDesktop);
@@ -781,6 +825,9 @@ export function App() {
             <span className="chat-title">{activeThread?.title || "Life Agent"}</span>
           </div>
           <div className="chat-header-right">
+            <span className="chat-meta" title="Permission mode (event-sourced checkpoint rollback enabled)">
+              {permissionMode}
+            </span>
             <span className="chat-meta">{speed === "deep" ? "deep" : "fast"}</span>
             <button
               type="button"
@@ -898,6 +945,7 @@ export function App() {
                   widget={item.widget}
                   payload={item.payload}
                   onResolveAction={(actionId, decision) => void handleResolveAction(actionId, decision)}
+                  onRevertCheckpoint={(checkpointId) => void handleRevertCheckpoint(checkpointId)}
                 />
               );
             })}

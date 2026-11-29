@@ -23,7 +23,8 @@ export interface StreamMessageHandlers {
 }
 
 export const api = {
-  health: () => req<{ ok: boolean; provider: string; vaultPath: string; vaultName?: string }>("/v1/health"),
+  health: () =>
+    req<{ ok: boolean; provider: string; vaultPath: string; vaultName?: string; permissionMode?: string }>("/v1/health"),
   vaultFiles: () => req<{ files: Array<{ path: string; source: string; size: number }> }>("/v1/vault/files"),
   vaultFile: (relPath: string) =>
     req<{ path: string; content: string }>(`/v1/vault/file?path=${encodeURIComponent(relPath)}`),
@@ -164,6 +165,10 @@ export const api = {
     req<{ action: Record<string, unknown> }>(`/v1/actions/${id}/resolve`, {
       method: "POST",
       body: JSON.stringify({ decision }),
+    }),
+  revertCheckpoint: (id: string) =>
+    req<{ ok: boolean; restored: string[] }>(`/v1/checkpoints/${id}/revert`, {
+      method: "POST",
     }),
   createPairing: () =>
     req<{ code: string; serverUrl: string; pairingUri: string; expiresAt: string }>("/v1/pairing/create", {

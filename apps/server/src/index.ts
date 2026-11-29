@@ -48,10 +48,12 @@ const publicBaseUrl = process.env.LIFE_AGENT_PUBLIC_URL?.trim() || null;
 const { app, runEvolutionTick, isAuthorizedToken } = createLifeAgentRuntime({
   vault,
   store,
+  dataDir,
   authToken,
   publicBaseUrl,
   webDistDir,
   enableNotifications: process.env.LIFE_AGENT_ENABLE_NOTIFICATIONS !== "0",
+  permissionMode: process.env.LIFE_AGENT_PERMISSION_MODE === "approval" ? "approval" : "bypass",
   gitRepoDirs,
   broadcast,
 });

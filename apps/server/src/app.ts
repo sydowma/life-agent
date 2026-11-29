@@ -29,6 +29,7 @@ import {
 import { TwoSpeedProviderRouter, type ProviderAdapter } from "@life-agent/providers";
 import { collectSensorSnapshot } from "@life-agent/sensors";
 import { z } from "zod";
+import { EventJournal } from "./event-journal.js";
 import { resolvePiBackendConfig, runPiAgentTurn } from "./pi-runtime.js";
 import {
   checkToolCallSafety,
@@ -37,18 +38,21 @@ import {
   executeApprovedComputerAction,
   getCommitmentLedger,
   type PendingComputerAction,
+  type PermissionMode,
   type ToolAuditDetails,
 } from "./tools.js";
 
 export interface ServerDeps {
   vault: VaultDriver;
   store: RuntimeStore;
+  dataDir?: string;
   provider?: ProviderAdapter;
   authToken?: string | null;
   publicBaseUrl?: string | null;
   webDistDir?: string | null;
   enableCalendar?: boolean;
   enableNotifications?: boolean;
+  permissionMode?: PermissionMode;
   gitRepoDirs?: string[];
   broadcast?: (event: ServerEvent) => void;
 }
@@ -65,6 +69,10 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
   const customProvider = deps.provider ?? null;
   const provider = deps.provider ?? new TwoSpeedProviderRouter();
   const piBackend = resolvePiBackendConfig();
+  const permissionMode: PermissionMode =
+    deps.permissionMode ?? (process.env.LIFE_AGENT_PERMISSION_MODE === "approval" ? "approval" : "bypass");
+  const journalDir = deps.dataDir ?? path.join(os.tmpdir(), "life-agent-events");
+  const journal = new EventJournal(journalDir, store);
   const emit = deps.broadcast ?? (() => {});
 
   const expandLoopSlashCommand = (
@@ -365,8 +373,11 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       "Reply concisely in Simplified Chinese Markdown unless the user explicitly asks for English.",
       "Use your tools actively:",
       "- Vault & Mirror: `get_mirror_snapshot`, `search_vault`, `read_vault_file`, `record_checkin`, `lock_commitment` (lock today's single Main Output), `resolve_commitment` (mark done/deferred/killed + set tomorrowMainOutput), `create_decision`, `propose_identity_upgrade` (for protected `profile/*` or `okr/current.md`).",
-      "- Pi 4+3 Computer Tools (parallel read-only): `ls`, `find`, `grep`, `read` (fast, zero-approval, auto-resolves ~/Dropbox -> ~/Library/CloudStorage/Dropbox & natively reads .md/.txt/.pdf including scanned-PDF Vision OCR/.docx/.xlsx/.pptx/images); `write`, `edit` (auto-writes Tier 2 vault files like memory/ & plans/, emits 1-click DiffApprovalCard for protected Tier 1 files); `bash` & `propose_computer_action` (always 1-click Approval Card, never silent).",
-      "- IMPORTANT: NEVER use `bash` or `propose_computer_action` just to list directories, search files, or read PDF/Word/Excel/image files — ALWAYS call `read`, `ls`, `find`, `grep` directly so the user is never spammed with unnecessary approval cards! And never re-propose an approval card that is already pending.",
+      "- Pi 4+3 Computer Tools (parallel read-only): `ls`, `find`, `grep`, `read` (fast, auto-resolves ~/Dropbox -> ~/Library/CloudStorage/Dropbox & natively reads .md/.txt/.pdf including scanned-PDF Vision OCR/.docx/.xlsx/.pptx/images); `write`, `edit`, `bash`, `propose_computer_action`.",
+      permissionMode === "bypass"
+        ? "- Execution Mode: BYPASS PERMISSION with automatic Append-Only Event Sourcing & Per-Turn Checkpoint Rollback. All non-secret file edits (including profile/* and okr/*) and safe shell commands run immediately with zero approval popups, and every modified file is snapshotted pre-turn for 1-click Undo. Hard safety denylist (git push, rm -rf /, Keychain, .env, tmp/, .ssh, password/backup files) remains enforced."
+        : "- Execution Mode: APPROVAL. Use `read`/`ls`/`find`/`grep` directly for inspection; mutating shell commands and protected edits emit 1-click approval cards.",
+      "- IMPORTANT: Prefer `read`, `ls`, `find`, `grep` over `bash` for inspecting files/PDFs/folders.",
       "- macOS Assist: `get_mac_context`, `open_local_target`, `copy_to_clipboard`, `send_mac_notification`.",
       "Never fabricate streaks, counts, file edits, or command outputs — execute or propose the tool first, then answer concisely with evidence.",
       `Today: ${today} (${dashboard.weekday})`,
@@ -382,12 +393,15 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
     ].join("\n");
 
     const runId = `run_${crypto.randomBytes(5).toString("hex")}`;
+    const turnJournal = journal.startTurnTracker(threadId, runId, vault.root);
     const tools = createLifeAgentTools({
       threadId,
       vault,
       store,
       getDashboard,
       emit: emitAndStream,
+      permissionMode,
+      turnJournal,
     });
 
     const piRes = await runPiAgentTurn({
@@ -414,6 +428,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
         const summary = isError
           ? `Tool error: ${errorText || "execution failed"}`
           : audit.summary || `Executed ${toolName}`;
+        turnJournal.recordToolCall(toolName, summary, isError);
         const toolItem = store.appendTurnItem({
           threadId,
           type: "tool_event",
@@ -424,6 +439,23 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
         emitAndStream(toolItem.event);
       },
     });
+
+    const checkpoint = turnJournal.finalize();
+    if (checkpoint) {
+      const cpItem = store.appendTurnItem({
+        threadId,
+        type: "widget",
+        widget: "checkpoint",
+        payload: {
+          id: checkpoint.id,
+          turnId: checkpoint.turnId,
+          status: checkpoint.status,
+          files: checkpoint.files.map((f) => ({ path: f.displayPath, existed: f.existed })),
+          createdAt: checkpoint.createdAt,
+        },
+      });
+      emitAndStream(cpItem.event);
+    }
 
     const finalText =
       piRes.text || (piRes.aborted ? "（已停止生成）" : "已完成工具调用（请查看上方工具记录）。");
@@ -484,6 +516,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       service: "life-agent-server",
       version: "0.1.0",
       engine: "pi-agent-core",
+      permissionMode,
       vaultPath: vault.root,
       vaultName: path.basename(vault.root),
       provider: customProvider
@@ -768,6 +801,34 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       emit(store.appendEvent({ event: "item.updated", item: updatedItem }));
     }
     return c.json({ action });
+  });
+
+  app.get("/v1/threads/:id/events", (c) => {
+    const id = c.req.param("id");
+    const limit = Math.min(500, Math.max(1, Number(c.req.query("limit") || 100)));
+    return c.json({ threadId: id, events: journal.readThreadEvents(id, limit) });
+  });
+
+  app.post("/v1/checkpoints/:id/revert", (c) => {
+    const id = c.req.param("id");
+    try {
+      const { checkpoint, restored } = journal.revertCheckpoint(id);
+      const updatedItem = store.updateWidgetPayload("checkpoint", "id", id, {
+        id: checkpoint.id,
+        turnId: checkpoint.turnId,
+        status: checkpoint.status,
+        revertedAt: checkpoint.revertedAt,
+        restored,
+        files: checkpoint.files.map((f) => ({ path: f.displayPath, existed: f.existed })),
+        createdAt: checkpoint.createdAt,
+      });
+      if (updatedItem) {
+        emit(store.appendEvent({ event: "item.updated", item: updatedItem }));
+      }
+      return c.json({ ok: true, checkpoint: { id: checkpoint.id, status: checkpoint.status }, restored });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
   });
 
   app.get("/v1/vault/files", (c) => {

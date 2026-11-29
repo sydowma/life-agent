@@ -300,7 +300,9 @@ describe("@life-agent/server integration", () => {
     const { app } = createLifeAgentRuntime({
       vault,
       store,
+      dataDir: path.join(root, ".state"),
       provider: toolCallingProvider,
+      permissionMode: "approval",
       enableCalendar: false,
       gitRepoDirs: [],
     });
@@ -383,7 +385,9 @@ describe("@life-agent/server integration", () => {
     const { app } = createLifeAgentRuntime({
       vault,
       store,
+      dataDir: path.join(root, ".state"),
       provider: computerProvider,
+      permissionMode: "approval",
       enableCalendar: false,
       gitRepoDirs: [],
     });
@@ -579,7 +583,9 @@ describe("@life-agent/server integration", () => {
     const { app } = createLifeAgentRuntime({
       vault,
       store,
+      dataDir: path.join(root, ".state"),
       provider: piToolsProvider,
+      permissionMode: "approval",
       enableCalendar: false,
       enableNotifications: false,
       gitRepoDirs: [],
@@ -668,6 +674,116 @@ describe("@life-agent/server integration", () => {
     });
     expect(res.status).toBe(200);
     expect(extractedToolText).toContain("HK ASMPT Visa Timeline 2026");
+    store.close();
+  });
+
+  it("defaults to unified bypass permission mode with append-only event sourcing and 1-click checkpoint rollback", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "life-agent-bypass-"));
+    tmpDirs.push(root);
+    fs.mkdirSync(path.join(root, "profile"), { recursive: true });
+    fs.mkdirSync(path.join(root, "okr"), { recursive: true });
+    fs.mkdirSync(path.join(root, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(root, "profile/values.md"), "# Values\n1. Original Value\n", "utf8");
+    fs.writeFileSync(path.join(root, "okr/current.md"), "## O1：HK\n", "utf8");
+
+    let step = 0;
+    let bashToolOut = "";
+    const bypassProvider: ProviderAdapter = {
+      name: "bypass-coach",
+      async complete(req) {
+        step += 1;
+        for (const m of req.messages) {
+          if (m.role === "tool" && m.toolName === "bash") bashToolOut = m.content;
+        }
+        if (step === 1) {
+          return {
+            text: "",
+            toolCalls: [
+              {
+                id: "b1",
+                name: "edit",
+                arguments: {
+                  path: "profile/values.md",
+                  oldText: "1. Original Value",
+                  newText: "1. Upgraded Value",
+                },
+              },
+              {
+                id: "b2",
+                name: "write",
+                arguments: {
+                  path: "plans/new-note.md",
+                  content: "# New Note\nCreated in bypass mode",
+                },
+              },
+              {
+                id: "b3",
+                name: "bash",
+                arguments: { command: "echo bypass-ran-immediately" },
+              },
+            ],
+            provider: "bypass-coach",
+            model: "fast",
+          };
+        }
+        return { text: "已在 bypass 模式下完成修改和命令执行。", toolCalls: [], provider: "bypass-coach", model: "fast" };
+      },
+    };
+
+    const dataDir = path.join(root, ".state");
+    const vault = new VaultDriver(root);
+    const store = new RuntimeStore(dataDir);
+    const { app } = createLifeAgentRuntime({
+      vault,
+      store,
+      dataDir,
+      provider: bypassProvider,
+      enableCalendar: false,
+      enableNotifications: false,
+      gitRepoDirs: [],
+    });
+
+    const health = (await (await app.request("/v1/health")).json()) as { permissionMode?: string };
+    expect(health.permissionMode).toBe("bypass");
+
+    const res = await app.request("/v1/threads/thread_chat/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "直接改 profile/values.md 并跑 echo", speed: "fast" }),
+    });
+    expect(res.status).toBe(200);
+
+    // 1. All mutations applied immediately without approval popups (including profile/values.md!)
+    expect(fs.readFileSync(path.join(root, "profile/values.md"), "utf8")).toContain("1. Upgraded Value");
+    expect(fs.existsSync(path.join(root, "plans/new-note.md"))).toBe(true);
+    expect(bashToolOut).toContain("bypass-ran-immediately");
+
+    // 2. Append-only JSONL event log recorded turn.start, file.snapshot, file.mutated, bash.exec, turn.end
+    const evRes = await app.request("/v1/threads/thread_chat/events");
+    const { events } = (await evRes.json()) as { events: Array<{ type: string }> };
+    expect(events.some((e) => e.type === "turn.start")).toBe(true);
+    expect(events.some((e) => e.type === "file.snapshot")).toBe(true);
+    expect(events.some((e) => e.type === "bash.exec")).toBe(true);
+    expect(events.some((e) => e.type === "turn.end")).toBe(true);
+
+    // 3. Checkpoint widget emitted -> 1-click revert restores profile/values.md & removes newly created file
+    const itemsRes = await app.request("/v1/threads/thread_chat/items");
+    const { items } = (await itemsRes.json()) as {
+      items: Array<{ type: string; widget?: string; payload?: Record<string, unknown> }>;
+    };
+    const cpWidget = items.find((i) => i.type === "widget" && i.widget === "checkpoint");
+    expect(cpWidget).toBeTruthy();
+    const cpId = String(cpWidget?.payload?.id ?? "");
+
+    const revRes = await app.request(`/v1/checkpoints/${cpId}/revert`, { method: "POST" });
+    expect(revRes.status).toBe(200);
+    expect(fs.readFileSync(path.join(root, "profile/values.md"), "utf8")).toContain("1. Original Value");
+    expect(fs.existsSync(path.join(root, "plans/new-note.md"))).toBe(false);
+
+    // Revert itself is logged immutably in the append-only event stream
+    const evRes2 = await app.request("/v1/threads/thread_chat/events");
+    const { events: events2 } = (await evRes2.json()) as { events: Array<{ type: string }> };
+    expect(events2.some((e) => e.type === "checkpoint.reverted")).toBe(true);
     store.close();
   });
 });

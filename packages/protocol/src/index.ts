@@ -173,7 +173,7 @@ export const TurnItemSchema = z.discriminatedUnion("type", [
     seq: z.number().int().nonnegative(),
     threadId: z.string(),
     type: z.literal("widget"),
-    widget: z.enum(["morning_card", "checkin_card", "weekly_stats", "decision_card", "command_approval"]),
+    widget: z.enum(["morning_card", "checkin_card", "weekly_stats", "decision_card", "command_approval", "checkpoint"]),
     payload: z.record(z.unknown()),
     createdAt: z.string(),
   }),

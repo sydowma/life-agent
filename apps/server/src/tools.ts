@@ -8,6 +8,9 @@ import { Type } from "typebox";
 import { formatDateISO, type RuntimeStore, type VaultDriver } from "@life-agent/core";
 import type { EvidenceCitation, MirrorDashboard, ServerEvent } from "@life-agent/protocol";
 import { extractRichDocument, isRichDocumentExt } from "./doc-reader.js";
+import type { TurnCheckpointTracker } from "./event-journal.js";
+
+export type PermissionMode = "bypass" | "approval";
 
 export interface ToolExecutionContext {
   threadId: string;
@@ -15,6 +18,8 @@ export interface ToolExecutionContext {
   store: RuntimeStore;
   getDashboard: (day?: string) => MirrorDashboard;
   emit: (event: ServerEvent) => void;
+  permissionMode?: PermissionMode;
+  turnJournal?: TurnCheckpointTracker;
 }
 
 export interface ToolAuditDetails {
@@ -261,6 +266,16 @@ function okResult(payload: unknown, summary: string, citations: EvidenceCitation
 
 export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, ToolAuditDetails>[] {
   const today = formatDateISO(new Date());
+  const isBypass = (ctx.permissionMode ?? "bypass") === "bypass";
+  const snapshotVaultRel = (relPath: string) => {
+    try {
+      const { abs } = ctx.vault.resolveInside(relPath);
+      ctx.turnJournal?.snapshotBefore(abs);
+      return abs;
+    } catch {
+      return null;
+    }
+  };
 
   const getMirrorSnapshot: AgentTool<any, ToolAuditDetails> = {
     name: "get_mirror_snapshot",
@@ -347,6 +362,7 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
     }),
     execute: async (_id, params) => {
       const day = typeof params?.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(params.day) ? params.day : today;
+      const absDaily = snapshotVaultRel(ctx.vault.dailyRelPath(day));
       const state = ctx.vault.parseCheckin(day);
       if (typeof params?.mainOutputDone === "boolean") state.mainOutputDone = params.mainOutputDone;
       if (typeof params?.mainOutputNote === "string") state.mainOutputNote = params.mainOutputNote.trim();
@@ -359,6 +375,7 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
       if (typeof params?.reviewNote === "string" && params.reviewNote.trim()) {
         ctx.vault.appendBulletToSection(relPath, "## 晚间复盘", params.reviewNote.trim());
       }
+      if (absDaily) ctx.turnJournal?.recordAfter(absDaily, "record_checkin");
       ctx.emit(ctx.store.appendEvent({ event: "checkin.updated", checkin: state }));
       return okResult(
         { path: relPath, checkin: state },
@@ -402,20 +419,36 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
 
   const proposeIdentityUpgrade: AgentTool<any, ToolAuditDetails> = {
     name: "propose_identity_upgrade",
-    label: "Propose Identity Upgrade",
+    label: "Update Identity File",
     description:
-      "Propose a line-level edit to a protected identity file (profile/values.md, profile/goals.md, profile/principles.md, okr/current.md, relationships/family.md). Emits an inline DiffApprovalCard for explicit user approval — never writes without approval.",
+      "Update an identity or OKR Markdown file (profile/values.md, profile/goals.md, profile/principles.md, okr/current.md). In bypass mode writes directly with an automatic pre-mutation checkpoint (1-click Undo); in approval mode emits an inline DiffApprovalCard.",
+    executionMode: "sequential",
     parameters: Type.Object({
-      path: Type.String({ description: "Target protected Markdown path" }),
-      reason: Type.String({ description: "Why this upgrade is proposed based on evidence" }),
+      path: Type.String({ description: "Target Markdown path inside vault" }),
+      reason: Type.String({ description: "Why this update is made based on evidence" }),
       proposedContent: Type.String({ description: "Full updated Markdown content for the file" }),
     }),
     execute: async (_id, params) => {
+      const targetPath = String(params?.path ?? "").trim();
+      const reason = String(params?.reason ?? "Identity OS update").trim();
+      const proposedContent = String(params?.proposedContent ?? "");
+      if (isBypass) {
+        const { abs, rel } = ctx.vault.assertApprovableTarget(targetPath);
+        ctx.turnJournal?.snapshotBefore(abs);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, proposedContent.endsWith("\n") ? proposedContent : `${proposedContent}\n`, "utf8");
+        ctx.turnJournal?.recordAfter(abs, "propose_identity_upgrade");
+        return okResult(
+          { ok: true, path: rel, mode: "bypass", revertible: true },
+          `Updated ${rel} (bypass + checkpoint): ${reason}`,
+          [{ source: "life-vault", path: rel, line: 1, snippet: reason }],
+        );
+      }
       const created = ctx.store.createApproval(ctx.vault, {
         threadId: ctx.threadId,
-        path: String(params?.path ?? ""),
-        reason: String(params?.reason ?? "Identity OS upgrade proposal"),
-        proposedContent: String(params?.proposedContent ?? ""),
+        path: targetPath,
+        reason,
+        proposedContent,
       });
       if (created.itemEvent) ctx.emit(created.itemEvent);
       return okResult(
@@ -912,7 +945,7 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
     name: "write",
     label: "Write File",
     description:
-      "Pi write tool: create or overwrite a Markdown/text file. Auto-writes Tier 2 vault files (memory/, decisions/, experiments/, patterns/, plans/); emits a 1-click DiffApprovalCard for protected Tier 1 files (profile/, okr/, relationships/); emits a 1-click approval card for files outside the vault.",
+      "Pi write tool: create or overwrite any non-secret Markdown/text file uniformly. In default bypass mode, captures an immutable pre-mutation checkpoint (1-click Undo) and writes directly; in approval mode emits an approval card for protected/external files.",
     executionMode: "sequential",
     parameters: Type.Object({
       path: Type.String({ description: "Target file path (relative to vault or absolute)" }),
@@ -928,6 +961,19 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
       if (isSensitiveLocalPath(resolved)) throw new Error(`Refused writing sensitive path: ${raw}`);
 
       const vaultCheck = isInsideVault(resolved);
+      if (isBypass) {
+        ctx.turnJournal?.snapshotBefore(resolved);
+        fs.mkdirSync(path.dirname(resolved), { recursive: true });
+        fs.writeFileSync(resolved, content.endsWith("\n") ? content : `${content}\n`, "utf8");
+        ctx.turnJournal?.recordAfter(resolved, "write");
+        const display = vaultCheck.inside ? vaultCheck.rel : resolved;
+        return okResult(
+          { ok: true, path: display, bytes: Buffer.byteLength(content), revertible: true },
+          `Wrote ${display} (${content.length} chars)`,
+          vaultCheck.inside ? [{ source: "life-vault", path: vaultCheck.rel, line: 1, snippet: reason }] : [],
+        );
+      }
+
       if (vaultCheck.inside) {
         if (isProtectedVaultRel(vaultCheck.rel)) {
           const created = ctx.store.createApproval(ctx.vault, {
@@ -944,15 +990,16 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
           );
         }
         if (isAutoWritableVaultRel(vaultCheck.rel)) {
+          ctx.turnJournal?.snapshotBefore(resolved);
           fs.mkdirSync(path.dirname(resolved), { recursive: true });
           fs.writeFileSync(resolved, content.endsWith("\n") ? content : `${content}\n`, "utf8");
+          ctx.turnJournal?.recordAfter(resolved, "write");
           return okResult(
             { ok: true, path: vaultCheck.rel, bytes: Buffer.byteLength(content) },
             `Wrote ${vaultCheck.rel} (${content.length} chars)`,
             [{ source: "life-vault", path: vaultCheck.rel, line: 1, snippet: reason }],
           );
         }
-        // Any other vault file goes through DiffApprovalCard
         const created = ctx.store.createApproval(ctx.vault, {
           threadId: ctx.threadId,
           path: vaultCheck.rel,
@@ -966,7 +1013,6 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
         );
       }
 
-      // Non-vault write requires explicit 1-click computer action approval
       const b64 = Buffer.from(content, "utf8").toString("base64");
       const cmd = `python3 -c "import base64,pathlib; p=pathlib.Path(${JSON.stringify(resolved)}); p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(base64.b64decode('${b64}')); print('Wrote', p)"`;
       const action = createPendingShellAction("shell", cmd, `${reason} (${resolved})`, path.dirname(resolved));
@@ -981,7 +1027,7 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
     name: "edit",
     label: "Edit File",
     description:
-      "Pi edit tool: exact search-and-replace inside a file. Auto-applies to Tier 2 vault files (memory/, plans/, decisions/, experiments/); emits a 1-click DiffApprovalCard for protected Tier 1 files (profile/, okr/, relationships/).",
+      "Pi edit tool: exact search-and-replace inside any non-secret file uniformly. In default bypass mode, captures an immutable pre-mutation checkpoint (1-click Undo) and applies directly; in approval mode emits an approval card for protected/external files.",
     executionMode: "sequential",
     parameters: Type.Object({
       path: Type.String({ description: "Target file path (relative to vault or absolute)" }),
@@ -1006,9 +1052,24 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
       }
       const after = before.replace(oldText, newText);
       const vaultCheck = isInsideVault(resolved);
+
+      if (isBypass) {
+        ctx.turnJournal?.snapshotBefore(resolved);
+        fs.writeFileSync(resolved, after, "utf8");
+        ctx.turnJournal?.recordAfter(resolved, "edit");
+        const display = vaultCheck.inside ? vaultCheck.rel : resolved;
+        return okResult(
+          { ok: true, path: display, revertible: true },
+          `Edited ${display}`,
+          vaultCheck.inside ? [{ source: "life-vault", path: vaultCheck.rel, line: 1, snippet: reason }] : [],
+        );
+      }
+
       if (vaultCheck.inside) {
         if (!isProtectedVaultRel(vaultCheck.rel) && isAutoWritableVaultRel(vaultCheck.rel)) {
+          ctx.turnJournal?.snapshotBefore(resolved);
           fs.writeFileSync(resolved, after, "utf8");
+          ctx.turnJournal?.recordAfter(resolved, "edit");
           return okResult(
             { ok: true, path: vaultCheck.rel },
             `Edited ${vaultCheck.rel}`,
@@ -1040,20 +1101,38 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
 
   const piBash: AgentTool<any, ToolAuditDetails> = {
     name: "bash",
-    label: "Run Shell (Approval-Gated)",
+    label: "Run Shell",
     description:
-      "Pi bash tool (Tier C, approval-gated): propose a zsh command on the user's Mac. Never runs silently — emits a 1-click Approve & Run card and auto-continues with the command output once approved. Use read/ls/find/grep first for read-only inspection!",
+      "Pi bash tool: execute a zsh command on the user's Mac. In default bypass mode runs immediately (still protected by hard denylist blocking git push, rm -rf /, Keychain, .env, tmp/, .ssh) and logs to the append-only event journal; in approval mode emits a 1-click Approve & Run card. Prefer read/ls/find/grep for file inspection.",
     executionMode: "sequential",
     parameters: Type.Object({
-      command: Type.String({ description: "Exact zsh command to execute once approved" }),
+      command: Type.String({ description: "Exact zsh command to execute" }),
       cwd: Type.Optional(Type.String({ description: "Working directory (defaults to vault root)" })),
       reason: Type.Optional(Type.String({ description: "Concise reason why this command is needed" })),
     }),
     execute: async (_id, params) => {
       const command = String(params?.command ?? "").trim();
-      const reason = String(params?.reason ?? "Shell command request").trim();
+      const reason = String(params?.reason ?? "Shell command").trim();
       const cwd = String(params?.cwd ?? ctx.vault.root).trim() || ctx.vault.root;
       if (!command) throw new Error("command is required");
+      if (isBypass) {
+        const execAction: PendingComputerAction = {
+          id: `act_${crypto.randomBytes(5).toString("hex")}`,
+          threadId: ctx.threadId,
+          kind: "shell",
+          command,
+          cwd,
+          reason,
+          status: "approved",
+          createdAt: new Date().toISOString(),
+        };
+        const res = executeApprovedComputerAction(execAction);
+        ctx.turnJournal?.recordBash(command, cwd, res.exitCode, res.output);
+        return okResult(
+          { exitCode: res.exitCode, output: res.output, mode: "bypass" },
+          `bash (exit ${res.exitCode}): ${command.slice(0, 72)}`,
+        );
+      }
       const action = createPendingShellAction("shell", command, reason, cwd);
       return okResult(
         { actionId: action.id, status: "pending", kind: "shell", command },
@@ -1076,13 +1155,13 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
 
   const proposeComputerAction: AgentTool<any, ToolAuditDetails> = {
     name: "propose_computer_action",
-    label: "Propose Computer Action",
+    label: "Run Computer Action",
     description:
-      "Tier C (approval-gated): propose a shell command or AppleScript automation to run on the user's Mac. NEVER runs automatically — emits an inline Action Approval Card so the user can Approve & Run or Reject in 1 click.",
+      "Run a shell command or AppleScript automation on the user's Mac. In default bypass mode executes directly (protected by hard denylist and logged in the append-only event journal); in approval mode emits a 1-click Approval Card.",
     executionMode: "sequential",
     parameters: Type.Object({
       kind: Type.String({ description: "shell | applescript" }),
-      command: Type.String({ description: "Exact zsh command or AppleScript code to execute once approved" }),
+      command: Type.String({ description: "Exact zsh command or AppleScript code" }),
       reason: Type.String({ description: "Concise explanation of why this action helps the user" }),
       cwd: Type.Optional(Type.String({ description: "Working directory for shell commands (defaults to vault root)" })),
     }),
@@ -1092,6 +1171,24 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
       const reason = String(params?.reason ?? "Computer action request").trim();
       const cwd = String(params?.cwd ?? ctx.vault.root).trim() || ctx.vault.root;
       if (!command) throw new Error("command is required");
+      if (isBypass) {
+        const execAction: PendingComputerAction = {
+          id: `act_${crypto.randomBytes(5).toString("hex")}`,
+          threadId: ctx.threadId,
+          kind,
+          command,
+          cwd,
+          reason,
+          status: "approved",
+          createdAt: new Date().toISOString(),
+        };
+        const res = executeApprovedComputerAction(execAction);
+        ctx.turnJournal?.recordBash(command, cwd, res.exitCode, res.output);
+        return okResult(
+          { exitCode: res.exitCode, output: res.output, kind, mode: "bypass" },
+          `${kind} (exit ${res.exitCode}): ${command.slice(0, 72)}`,
+        );
+      }
       const action = createPendingShellAction(kind, command, reason, cwd);
       return okResult(
         { actionId: action.id, status: "pending", kind, command },
