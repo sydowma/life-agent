@@ -59,8 +59,10 @@ out = {"text": "", "pages": 0, "ocrImages": []}
 try:
     import fitz
     doc = fitz.open(fp)
+    if doc.is_encrypted:
+        doc.authenticate("")
     out["pages"] = len(doc)
-    max_pages = min(len(doc), 20)
+    max_pages = min(len(doc), 25)
     parts = []
     for i in range(max_pages):
         t = doc[i].get_text("text").strip()
@@ -68,11 +70,11 @@ try:
             parts.append(f"--- Page {i + 1}/{len(doc)} ---\\n{t}")
     text = "\\n\\n".join(parts).strip()
     out["text"] = text
-    # If text is near-empty (scanned PDF), render first 5 pages to PNG for local Vision OCR
+    # If text is near-empty (scanned PDF), render up to 12 pages to PNG for local Vision OCR
     if len(text) < 25 and len(doc) > 0:
         tmp = tempfile.mkdtemp(prefix="life-agent-pdf-ocr-")
         imgs = []
-        for i in range(min(len(doc), 5)):
+        for i in range(min(len(doc), 12)):
             pix = doc[i].get_pixmap(dpi=160)
             p = os.path.join(tmp, f"page-{i + 1}.png")
             pix.save(p)

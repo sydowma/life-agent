@@ -132,4 +132,26 @@ describe("@life-agent/core", () => {
     expect(hits.some((h) => h.path === "profile/principles.md")).toBe(true);
     store.close();
   });
+
+  it("returns the most recent N thread items in chronological order (no history amnesia)", () => {
+    const { store } = makeTempVault();
+    store.ensureDefaultThreads();
+    for (let i = 1; i <= 12; i += 1) {
+      store.appendTurnItem({
+        threadId: "thread_daily",
+        type: "message",
+        role: i % 2 === 1 ? "user" : "assistant",
+        text: `msg-${i}`,
+      });
+    }
+    const recent = store.listThreadItems("thread_daily", 4);
+    expect(recent).toHaveLength(4);
+    expect(recent.map((it) => (it.type === "message" ? it.text : ""))).toEqual([
+      "msg-9",
+      "msg-10",
+      "msg-11",
+      "msg-12",
+    ]);
+    store.close();
+  });
 });

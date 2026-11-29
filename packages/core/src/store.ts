@@ -265,9 +265,13 @@ export class RuntimeStore {
     return { item, event };
   }
 
-  public listThreadItems(threadId: string, limit = 100): TurnItem[] {
+  public listThreadItems(threadId: string, limit = 200): TurnItem[] {
     const rows = this.db
-      .prepare("SELECT payload_json FROM turn_items WHERE thread_id = ? ORDER BY seq ASC LIMIT ?")
+      .prepare(
+        `SELECT payload_json FROM (
+           SELECT seq, payload_json FROM turn_items WHERE thread_id = ? ORDER BY seq DESC LIMIT ?
+         ) ORDER BY seq ASC`,
+      )
       .all(threadId, limit) as Array<{ payload_json: string }>;
     return rows.map((r) => JSON.parse(r.payload_json) as TurnItem);
   }

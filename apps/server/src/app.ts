@@ -305,9 +305,9 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       }
     };
 
-    // Load prior multi-turn conversation history BEFORE appending the new user message
-    // Include resolved Computer Action / Diff Approval outcomes so the agent sees what the user just approved!
-    const existingItems = store.listThreadItems(threadId, 80);
+    // Load RECENT multi-turn conversation history BEFORE appending the new user message
+    // Include resolved Computer Action / Diff Approval outcomes + recent tool summaries so the agent never loses memory
+    const existingItems = store.listThreadItems(threadId, 160);
     const historyMessages: Array<{ role: "user" | "assistant"; text: string }> = [];
     for (const it of existingItems) {
       if (it.type === "message") {
@@ -320,6 +320,11 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
               ? `[User Approved & Executed Computer Action ${p.id ?? ""}]\nCommand: ${p.command ?? ""}\nExit Code: ${p.exitCode ?? "unknown"}\nOutput:\n${String(p.output ?? "(no output)").slice(0, 2000)}`
               : `[User Rejected Computer Action ${p.id ?? ""}]\nCommand: ${p.command ?? ""}`;
           historyMessages.push({ role: "user", text: summary });
+        } else if (p.status === "pending") {
+          historyMessages.push({
+            role: "assistant",
+            text: `[Pending Computer Action ${p.id ?? ""} already proposed and awaiting user click — do NOT propose a duplicate card for the same task]`,
+          });
         }
       } else if (it.type === "approval" && (it.status === "approved" || it.status === "rejected")) {
         historyMessages.push({
@@ -328,7 +333,7 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
         });
       }
     }
-    const recentHistory = historyMessages.slice(-18);
+    const recentHistory = historyMessages.slice(-24);
 
     // Auto-title generic sessions from the first user prompt
     if (recentHistory.length === 0 && /^(Session \d|New Session)/.test(thread.title)) {
@@ -360,7 +365,8 @@ export function createLifeAgentRuntime(deps: ServerDeps) {
       "Reply concisely in Simplified Chinese Markdown unless the user explicitly asks for English.",
       "Use your tools actively:",
       "- Vault & Mirror: `get_mirror_snapshot`, `search_vault`, `read_vault_file`, `record_checkin`, `lock_commitment` (lock today's single Main Output), `resolve_commitment` (mark done/deferred/killed + set tomorrowMainOutput), `create_decision`, `propose_identity_upgrade` (for protected `profile/*` or `okr/current.md`).",
-      "- Pi 4+3 Computer Tools (parallel read-only): `ls`, `find`, `grep`, `read` (fast, zero-approval, auto-resolves ~/Dropbox -> ~/Library/CloudStorage/Dropbox & reads .md/.txt/.pdf including scanned-PDF OCR/.docx/.xlsx/.pptx/images); `write`, `edit` (auto-writes Tier 2 vault files like memory/ & plans/, emits 1-click DiffApprovalCard for protected Tier 1 files); `bash` & `propose_computer_action` (always 1-click Approval Card, never silent).",
+      "- Pi 4+3 Computer Tools (parallel read-only): `ls`, `find`, `grep`, `read` (fast, zero-approval, auto-resolves ~/Dropbox -> ~/Library/CloudStorage/Dropbox & natively reads .md/.txt/.pdf including scanned-PDF Vision OCR/.docx/.xlsx/.pptx/images); `write`, `edit` (auto-writes Tier 2 vault files like memory/ & plans/, emits 1-click DiffApprovalCard for protected Tier 1 files); `bash` & `propose_computer_action` (always 1-click Approval Card, never silent).",
+      "- IMPORTANT: NEVER use `bash` or `propose_computer_action` just to list directories, search files, or read PDF/Word/Excel/image files — ALWAYS call `read`, `ls`, `find`, `grep` directly so the user is never spammed with unnecessary approval cards! And never re-propose an approval card that is already pending.",
       "- macOS Assist: `get_mac_context`, `open_local_target`, `copy_to_clipboard`, `send_mac_notification`.",
       "Never fabricate streaks, counts, file edits, or command outputs — execute or propose the tool first, then answer concisely with evidence.",
       `Today: ${today} (${dashboard.weekday})`,
