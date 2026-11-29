@@ -27,7 +27,7 @@ const SHORTCUTS: Array<{ keys: string; desc: string }> = [
   { keys: "⌘⇧J", desc: "跳回对话最底部" },
   { keys: "⌘L  or  /", desc: "聚焦输入框" },
   { keys: "⌘N", desc: "新建会话" },
-  { keys: "⌘[ / ⌘]", desc: "切换到上一个 / 下一个会话" },
+  { keys: "⌘[ / ⌘]  or  ⌃Tab", desc: "切换到上一个 / 下一个会话" },
   { keys: "⌘K", desc: "打开 / 搜索 Obsidian Vault 知识库" },
   { keys: "⌘⇧D", desc: "切换 Fast / Deep 模型" },
   { keys: "⌘⇧T", desc: "切换深色 / 浅色主题" },
@@ -50,23 +50,65 @@ function transformWikiLinks(md: string): string {
   });
 }
 
-function VaultMarkdown({ text, onOpenFile }: { text: string; onOpenFile: (relPath: string) => void }) {
+function parseVaultHref(href: string, vaultPath: string): string | null {
+  if (!href) return null;
+  let raw = href.trim();
+  if (raw.startsWith("vault://")) {
+    try {
+      raw = decodeURIComponent(raw.slice(8));
+    } catch {
+      raw = raw.slice(8);
+    }
+    return raw.replace(/#.*$/, "").replace(/:\d+(?:-\d+)?$/, "").trim() || null;
+  }
+  if (/^https?:\/\//i.test(raw) || /^mailto:/i.test(raw)) return null;
+
+  if (/^file:\/\//i.test(raw)) {
+    raw = raw.replace(/^file:\/\//i, "");
+  }
+  try {
+    raw = decodeURIComponent(raw);
+  } catch {
+    // keep as-is
+  }
+  // Strip #L12 / #section and :12 / :12-20 line suffixes
+  const cleaned = raw.replace(/#.*$/, "").replace(/:\d+(?:-\d+)?$/, "").trim();
+  if (!cleaned) return null;
+
+  const normVault = vaultPath.replace(/\/+$/, "");
+  if (normVault && (cleaned === normVault || cleaned.startsWith(`${normVault}/`))) {
+    return cleaned.slice(normVault.length + 1);
+  }
+  if (cleaned.toLowerCase().endsWith(".md")) {
+    return cleaned.replace(/^(?:\.\.\/)+/, "").replace(/^\.\//, "").replace(/^\/+/, "");
+  }
+  return null;
+}
+
+function VaultMarkdown({
+  text,
+  vaultPath,
+  onOpenFile,
+}: {
+  text: string;
+  vaultPath: string;
+  onOpenFile: (relPath: string) => void;
+}) {
   return (
     <Markdown
       remarkPlugins={[remarkGfm]}
       components={{
         a: ({ href, children, ...props }) => {
           const target = href ?? "";
-          const isVaultLink = target.startsWith("vault://") || (!/^[a-z]+:/i.test(target) && target.endsWith(".md"));
-          if (isVaultLink) {
+          const vaultRel = parseVaultHref(target, vaultPath);
+          if (vaultRel) {
             return (
               <a
                 {...props}
-                href={target}
+                href={`vault://${encodeURIComponent(vaultRel)}`}
                 onClick={(e) => {
                   e.preventDefault();
-                  const raw = target.startsWith("vault://") ? decodeURIComponent(target.slice(8)) : target;
-                  onOpenFile(raw);
+                  onOpenFile(vaultRel);
                 }}
               >
                 {children}
@@ -242,6 +284,7 @@ export function App() {
   // Slide-over Vault / Obsidian Knowledge Viewer state
   const [vaultOpen, setVaultOpen] = useState<boolean>(false);
   const [vaultName, setVaultName] = useState<string>("Vault");
+  const [vaultPath, setVaultPath] = useState<string>("");
   const [permissionMode, setPermissionMode] = useState<string>("bypass");
   const [vaultFiles, setVaultFiles] = useState<Array<{ path: string; source: string; size: number }>>([]);
   const [vaultQuery, setVaultQuery] = useState<string>("");
@@ -269,7 +312,8 @@ export function App() {
     setVaultLoading(true);
     try {
       const files = vaultFiles.length > 0 ? vaultFiles : await loadVaultFiles();
-      const cleaned = rawTarget.replace(/^\/+/, "");
+      const parsed = parseVaultHref(rawTarget, vaultPath) ?? rawTarget;
+      const cleaned = parsed.replace(/#.*$/, "").replace(/:\d+(?:-\d+)?$/, "").replace(/^\/+/, "");
       const exact =
         files.find((f) => f.path === cleaned || f.path === `${cleaned}.md`) ??
         files.find((f) => f.path.endsWith(`/${cleaned}`) || f.path.endsWith(`/${cleaned}.md`));
@@ -303,6 +347,8 @@ export function App() {
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const activeStreamThreadRef = useRef<string | null>(null);
+  const activeIdRef = useRef<string>(activeId);
+  activeIdRef.current = activeId;
 
   const upsertItem = (item: TurnItem) => {
     setItems((prev) => (prev.some((x) => x.id === item.id) ? prev : [...prev, item]));
@@ -312,10 +358,12 @@ export function App() {
     const [h, t] = await Promise.all([api.health(), api.threads()]);
     setProvider(h.provider);
     if (h.vaultName) setVaultName(h.vaultName);
+    if (h.vaultPath) setVaultPath(h.vaultPath);
     if (h.permissionMode) setPermissionMode(h.permissionMode);
     setThreads(t.threads);
-    const nextId = preferredId ?? (t.threads.some((x) => x.id === activeId) ? activeId : t.threads[0]?.id ?? "");
-    if (nextId && nextId !== activeId) setActiveId(nextId);
+    const nextId =
+      preferredId ?? (t.threads.some((x) => x.id === activeIdRef.current) ? activeIdRef.current : t.threads[0]?.id ?? "");
+    if (nextId && nextId !== activeIdRef.current) setActiveId(nextId);
   };
 
   useEffect(() => {
@@ -323,14 +371,24 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     promptJumpIdxRef.current = -1;
     historyIdxRef.current = -1;
     setHighlightedPromptId(null);
+    setStreamDelta("");
+    setStatusLabel("");
+    setErrorMsg("");
     if (!activeId) {
       setItems([]);
       return;
     }
-    void api.threadItems(activeId).then((res) => setItems(res.items));
+    setItems([]);
+    void api.threadItems(activeId).then((res) => {
+      if (!cancelled) setItems(res.items);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [activeId]);
 
   useEffect(() => {
@@ -437,8 +495,11 @@ export function App() {
         text,
         speed,
         {
-          onStatus: (st) => setStatusLabel(st.label),
+          onStatus: (st) => {
+            if (activeIdRef.current === targetId) setStatusLabel(st.label);
+          },
           onItem: (item) => {
+            if (activeIdRef.current !== targetId) return;
             if (item.type === "message" && item.role === "assistant") {
               setStreamDelta("");
               setStatusLabel("");
@@ -446,13 +507,18 @@ export function App() {
             upsertItem(item);
           },
           onDelta: (delta) => {
+            if (activeIdRef.current !== targetId) return;
             setStatusLabel("");
             setStreamDelta((prev) => prev + delta);
           },
-          onDeltaReset: () => setStreamDelta(""),
+          onDeltaReset: () => {
+            if (activeIdRef.current === targetId) setStreamDelta("");
+          },
           onDone: () => {
-            setStreamDelta("");
-            setStatusLabel("");
+            if (activeIdRef.current === targetId) {
+              setStreamDelta("");
+              setStatusLabel("");
+            }
           },
         },
         controller.signal,
@@ -461,18 +527,25 @@ export function App() {
       setThreads(updatedThreads.threads);
     } catch (err) {
       if (!(err instanceof DOMException && err.name === "AbortError")) {
-        setErrorMsg(err instanceof Error ? err.message : "Failed to send message");
+        if (activeIdRef.current === targetId) {
+          setErrorMsg(err instanceof Error ? err.message : "Failed to send message");
+        }
       }
-      // Re-sync thread state in case partial items were persisted
-      const [updatedItems, updatedThreads] = await Promise.all([api.threadItems(targetId), api.threads()]);
-      setItems(updatedItems.items);
+      // Re-sync thread state only if still viewing this thread
+      const updatedThreads = await api.threads();
       setThreads(updatedThreads.threads);
+      if (activeIdRef.current === targetId) {
+        const updatedItems = await api.threadItems(targetId);
+        setItems(updatedItems.items);
+      }
     } finally {
       abortRef.current = null;
       activeStreamThreadRef.current = null;
       setSending(false);
-      setStreamDelta("");
-      setStatusLabel("");
+      if (activeIdRef.current === targetId) {
+        setStreamDelta("");
+        setStatusLabel("");
+      }
       setTimeout(() => inputRef.current?.focus(), 30);
     }
   };
@@ -526,13 +599,21 @@ export function App() {
         }
       }
 
-      // Switch session: Cmd+[ / Cmd+] or Alt+Shift+Up/Down
-      if ((meta && (e.key === "[" || e.key === "]")) || (e.altKey && e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown"))) {
+      // Switch session: Cmd+[ / Cmd+], Ctrl+Tab / Ctrl+Shift+Tab, or Alt+Shift+Up/Down
+      const isBracketSwitch = meta && !e.shiftKey && (e.code === "BracketLeft" || e.code === "BracketRight" || e.key === "[" || e.key === "]");
+      const isCtrlTabSwitch = e.ctrlKey && !e.metaKey && !e.altKey && e.key === "Tab";
+      const isAltShiftArrow = e.altKey && e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown");
+      if (isBracketSwitch || isCtrlTabSwitch || isAltShiftArrow) {
+        e.preventDefault();
+        e.stopPropagation();
         if (threads.length > 1) {
-          e.preventDefault();
-          const curIdx = threads.findIndex((t) => t.id === activeId);
-          const delta = e.key === "[" || e.key === "ArrowUp" ? -1 : 1;
-          const nextIdx = (curIdx + delta + threads.length) % threads.length;
+          const curIdx = Math.max(0, threads.findIndex((t) => t.id === activeId));
+          const goPrev =
+            e.code === "BracketLeft" ||
+            e.key === "[" ||
+            e.key === "ArrowUp" ||
+            (isCtrlTabSwitch && e.shiftKey);
+          const nextIdx = (curIdx + (goPrev ? -1 : 1) + threads.length) % threads.length;
           setActiveId(threads[nextIdx].id);
         }
         return;
@@ -614,8 +695,8 @@ export function App() {
         }
       }
     };
-    window.addEventListener("keydown", onGlobalKeyDown);
-    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+    window.addEventListener("keydown", onGlobalKeyDown, true);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown, true);
   }, [activeId, threads, userPrompts, sending, shortcutsOpen, vaultOpen, pairing, renamingId, vaultFiles.length]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -873,7 +954,7 @@ export function App() {
                     <div className={`bubble ${item.role}${isHighlighted ? " prompt-jump-highlight" : ""}`}>
                       {item.role === "assistant" ? (
                         <div className="md">
-                          <VaultMarkdown text={item.text} onOpenFile={(p) => void openVaultFile(p)} />
+                          <VaultMarkdown text={item.text} vaultPath={vaultPath} onOpenFile={(p) => void openVaultFile(p)} />
                         </div>
                       ) : (
                         item.text
@@ -961,7 +1042,7 @@ export function App() {
               <div className="msg-row assistant">
                 <div className="bubble assistant streaming">
                   <div className="md">
-                    <VaultMarkdown text={streamDelta} onOpenFile={(p) => void openVaultFile(p)} />
+                    <VaultMarkdown text={streamDelta} vaultPath={vaultPath} onOpenFile={(p) => void openVaultFile(p)} />
                     <span className="stream-cursor" aria-hidden="true" />
                   </div>
                 </div>
@@ -1126,7 +1207,7 @@ export function App() {
                 </div>
               ) : (
                 <div className="md">
-                  <VaultMarkdown text={activeVaultFile.content} onOpenFile={(p) => void openVaultFile(p)} />
+                  <VaultMarkdown text={activeVaultFile.content} vaultPath={vaultPath} onOpenFile={(p) => void openVaultFile(p)} />
                 </div>
               )}
             </div>

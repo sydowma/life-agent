@@ -8,6 +8,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  shell,
   Tray,
 } from "electron";
 import WebSocket from "ws";
@@ -80,6 +81,13 @@ function createMainWindow(): void {
   });
 
   void mainWindow.loadURL(UI_URL);
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: "deny" };
+  });
 
   mainWindow.on("close", (event) => {
     if (!isQuitting && process.platform === "darwin") {
