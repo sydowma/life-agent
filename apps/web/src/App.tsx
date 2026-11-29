@@ -438,6 +438,9 @@ export function App() {
       if (activeId) {
         const res = await api.threadItems(activeId);
         setItems(res.items);
+        if (decision === "approve") {
+          void sendText("已批准并执行上述操作，请结合执行结果直接继续。");
+        }
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to resolve action");

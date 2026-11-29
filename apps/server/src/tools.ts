@@ -87,15 +87,31 @@ export function validateSafeCommand(command: string): { ok: true } | { ok: false
   return { ok: true };
 }
 
+const SENSITIVE_PATH_RE =
+  /(^|\/)(tmp|\.env(?:\.[^/]*)?|\.ssh|\.gnupg|\.aws)(\/|$)|\.(key|pem|p12|kdbx)$|(1password|emergency\s*kit|backup-codes|2auth|utc--\d{4}-|安全令)/i;
+
+export function isSensitiveLocalPath(target: string): boolean {
+  return SENSITIVE_PATH_RE.test(target);
+}
+
 export function checkToolCallSafety(toolName: string, args: unknown): { block?: boolean; reason?: string } | undefined {
   const obj = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
-  if (toolName === "open_local_target" || toolName === "list_local_dir") {
+  if (
+    toolName === "open_local_target" ||
+    toolName === "list_local_dir" ||
+    toolName === "ls" ||
+    toolName === "read" ||
+    toolName === "find" ||
+    toolName === "grep" ||
+    toolName === "write" ||
+    toolName === "edit"
+  ) {
     const target = String(obj.target ?? obj.path ?? "").trim();
-    if (/(^|\/)(tmp|\.env|\.ssh|\.gnupg|\.aws)(\/|$)/i.test(target) || /\.(key|pem)$/i.test(target)) {
+    if (target && isSensitiveLocalPath(target)) {
       return { block: true, reason: `Blocked accessing sensitive path: ${target}` };
     }
   }
-  if (toolName === "propose_computer_action") {
+  if (toolName === "propose_computer_action" || toolName === "bash") {
     const command = String(obj.command ?? "");
     const check = validateSafeCommand(command);
     if (!check.ok) return { block: true, reason: check.reason };
@@ -595,11 +611,446 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
     },
   };
 
+  // ---------- Pi Minimal 4+3 Coding/Computer Tools (read, write, edit, bash, grep, find, ls) ----------
+
+  const createPendingShellAction = (kind: "shell" | "applescript", command: string, reason: string, cwd: string) => {
+    const check = validateSafeCommand(command);
+    if (!check.ok) throw new Error(check.reason);
+
+    const actionId = `act_${crypto.randomBytes(5).toString("hex")}`;
+    const action: PendingComputerAction = {
+      id: actionId,
+      threadId: ctx.threadId,
+      kind,
+      command,
+      cwd,
+      reason,
+      status: "pending",
+      createdAt: new Date().toISOString(),
+    };
+    const existing = ctx.store.getKv<Record<string, PendingComputerAction>>("computer_actions", {});
+    existing[actionId] = action;
+    ctx.store.setKv("computer_actions", existing);
+
+    const appended = ctx.store.appendTurnItem({
+      threadId: ctx.threadId,
+      type: "widget",
+      widget: "command_approval",
+      payload: action as unknown as Record<string, unknown>,
+    });
+    ctx.emit(appended.event);
+    return action;
+  };
+
+  const isInsideVault = (absPath: string): { inside: boolean; rel: string } => {
+    const abs = path.resolve(absPath);
+    if (abs === ctx.vault.root || abs.startsWith(ctx.vault.root + path.sep)) {
+      return { inside: true, rel: path.relative(ctx.vault.root, abs).replace(/\\/g, "/") };
+    }
+    return { inside: false, rel: abs };
+  };
+
+  const isProtectedVaultRel = (rel: string): boolean =>
+    rel.startsWith("profile/") || rel.startsWith("okr/") || rel.startsWith("relationships/");
+
+  const isAutoWritableVaultRel = (rel: string): boolean =>
+    /^memory\/\d{4}-\d{2}-\d{2}\.md$/.test(rel) ||
+    /^memory\/\d{4}-W\d{2}\.md$/.test(rel) ||
+    /^decisions\/.+\.md$/.test(rel) ||
+    /^experiments\/.+\.md$/.test(rel) ||
+    /^patterns\/.+\.md$/.test(rel) ||
+    /^plans\/.+\.md$/.test(rel);
+
+  const piRead: AgentTool<any, ToolAuditDetails> = {
+    name: "read",
+    label: "Read File",
+    description:
+      "Pi read tool (Tier A, read-only): read a local text/Markdown/code file with optional 1-based line offset & limit. Resolves ~/Dropbox -> ~/Library/CloudStorage/Dropbox automatically. Blocks sensitive/secret files.",
+    parameters: Type.Object({
+      path: Type.String({ description: "File path (relative to vault or absolute / ~/...)" }),
+      offset: Type.Optional(Type.Number({ description: "1-based starting line number (default 1)" })),
+      limit: Type.Optional(Type.Number({ description: "Max lines to read (default 200, max 500)" })),
+    }),
+    execute: async (_id, params) => {
+      const raw = String(params?.path ?? "").trim();
+      if (!raw) throw new Error("path is required");
+      const { resolved, note } = resolveSmartLocalPath(raw, ctx.vault.root);
+      if (isSensitiveLocalPath(resolved)) throw new Error(`Refused reading sensitive path: ${raw}`);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        throw new Error(`File not found: ${resolved}`);
+      }
+      const stat = fs.statSync(resolved);
+      if (stat.size > 1_500_000) {
+        throw new Error(`File too large for direct text read (${Math.round(stat.size / 1024)} KB): ${resolved}`);
+      }
+      const buf = fs.readFileSync(resolved);
+      if (buf.subarray(0, 2048).includes(0)) {
+        return okResult(
+          { path: resolved, binary: true, sizeBytes: stat.size },
+          `Binary file (${Math.round(stat.size / 1024)} KB): ${path.basename(resolved)}`,
+        );
+      }
+      const lines = buf.toString("utf8").split(/\r?\n/);
+      const start = Math.max(1, Number(params?.offset ?? 1));
+      const limit = Math.min(500, Math.max(1, Number(params?.limit ?? 200)));
+      const slice = lines.slice(start - 1, start - 1 + limit);
+      const numbered = slice.map((l, i) => `${start + i}: ${l}`).join("\n");
+      const vaultCheck = isInsideVault(resolved);
+      const citations: EvidenceCitation[] = vaultCheck.inside
+        ? [{ source: "life-vault", path: vaultCheck.rel, line: start, snippet: slice.slice(0, 2).join(" ").slice(0, 120) }]
+        : [];
+      return okResult(
+        {
+          path: resolved,
+          note,
+          totalLines: lines.length,
+          fromLine: start,
+          toLine: start + slice.length - 1,
+          truncated: start - 1 + slice.length < lines.length,
+          content: numbered.slice(0, 16000),
+        },
+        `Read ${vaultCheck.inside ? vaultCheck.rel : resolved} (L${start}-${start + slice.length - 1}/${lines.length})`,
+        citations,
+      );
+    },
+  };
+
+  const piFind: AgentTool<any, ToolAuditDetails> = {
+    name: "find",
+    label: "Find Files",
+    description:
+      "Pi find tool (Tier A, read-only): recursively find files matching a filename substring/pattern under a local folder (supports smart ~/Dropbox -> ~/Library/CloudStorage/Dropbox resolution).",
+    parameters: Type.Object({
+      path: Type.Optional(Type.String({ description: "Root directory to search (defaults to vault root)" })),
+      pattern: Type.Optional(Type.String({ description: "Optional case-insensitive filename substring or regex" })),
+      maxDepth: Type.Optional(Type.Number({ description: "Max recursion depth (1-6, default 4)" })),
+      limit: Type.Optional(Type.Number({ description: "Max matches (1-100, default 40)" })),
+    }),
+    execute: async (_id, params) => {
+      const raw = String(params?.path ?? ".").trim() || ".";
+      const { resolved, note } = resolveSmartLocalPath(raw, ctx.vault.root);
+      if (isSensitiveLocalPath(resolved)) throw new Error(`Refused searching sensitive path: ${raw}`);
+      if (!fs.existsSync(resolved)) {
+        return okResult({ exists: false, requested: raw, resolved, matches: [] }, `Directory not found: ${raw}`);
+      }
+      const patternStr = String(params?.pattern ?? "").trim();
+      let matcher: RegExp | null = null;
+      if (patternStr) {
+        try {
+          matcher = new RegExp(patternStr, "i");
+        } catch {
+          matcher = new RegExp(patternStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        }
+      }
+      const maxDepth = Math.min(6, Math.max(1, Number(params?.maxDepth ?? 4)));
+      const limit = Math.min(100, Math.max(1, Number(params?.limit ?? 40)));
+      const matches: Array<{ path: string; size: number; mtime: string }> = [];
+
+      const walk = (dir: string, rel: string, depth: number) => {
+        if (depth > maxDepth || matches.length >= limit) return;
+        let items: fs.Dirent[];
+        try {
+          items = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const it of items.sort((a, b) => a.name.localeCompare(b.name))) {
+          if (matches.length >= limit) break;
+          if (it.name.startsWith(".") || it.name === "node_modules") continue;
+          const childRel = rel ? `${rel}/${it.name}` : it.name;
+          const full = path.join(dir, it.name);
+          if (isSensitiveLocalPath(childRel) || isSensitiveLocalPath(it.name)) continue;
+          if (it.isDirectory()) {
+            walk(full, childRel, depth + 1);
+          } else if (!matcher || matcher.test(childRel)) {
+            let size = 0;
+            let mtime = "";
+            try {
+              const st = fs.statSync(full);
+              size = st.size;
+              mtime = st.mtime.toISOString().slice(0, 10);
+            } catch {
+              // ignore
+            }
+            matches.push({ path: childRel, size, mtime });
+          }
+        }
+      };
+
+      walk(resolved, "", 1);
+      return okResult(
+        { root: resolved, note, pattern: patternStr || "*", count: matches.length, matches },
+        `find "${patternStr || "*"}" in ${resolved} → ${matches.length} files`,
+      );
+    },
+  };
+
+  const piGrep: AgentTool<any, ToolAuditDetails> = {
+    name: "grep",
+    label: "Grep Content",
+    description:
+      "Pi grep tool (Tier A, read-only): fast text/regex search inside files under a directory using ripgrep (`rg`) or Node fallback. Automatically skips hidden/secret files.",
+    parameters: Type.Object({
+      pattern: Type.String({ description: "Search string or regex pattern" }),
+      path: Type.Optional(Type.String({ description: "Directory or file to search (defaults to vault root)" })),
+      limit: Type.Optional(Type.Number({ description: "Max matching lines (1-60, default 25)" })),
+    }),
+    execute: async (_id, params) => {
+      const pattern = String(params?.pattern ?? "").trim();
+      if (!pattern) throw new Error("pattern is required");
+      const raw = String(params?.path ?? ".").trim() || ".";
+      const { resolved, note } = resolveSmartLocalPath(raw, ctx.vault.root);
+      if (isSensitiveLocalPath(resolved)) throw new Error(`Refused grepping sensitive path: ${raw}`);
+      if (!fs.existsSync(resolved)) {
+        return okResult({ exists: false, pattern, root: resolved, hits: [] }, `Path not found: ${raw}`);
+      }
+      const limit = Math.min(60, Math.max(1, Number(params?.limit ?? 25)));
+
+      const rgRes = spawnSync(
+        "rg",
+        [
+          "-n",
+          "-i",
+          "--no-heading",
+          "--max-count",
+          "5",
+          "--glob",
+          "!tmp/**",
+          "--glob",
+          "!.env*",
+          "--glob",
+          "!.git/**",
+          "--glob",
+          "!node_modules/**",
+          "--glob",
+          "!*.key",
+          "--glob",
+          "!*.pem",
+          pattern,
+          resolved,
+        ],
+        { encoding: "utf8", timeout: 8000, maxBuffer: 512 * 1024 },
+      );
+
+      const hits: Array<{ path: string; line: number; text: string }> = [];
+      if (!rgRes.error && (rgRes.status === 0 || rgRes.status === 1)) {
+        for (const rawLine of (rgRes.stdout || "").split(/\r?\n/)) {
+          if (!rawLine || hits.length >= limit) break;
+          const m = rawLine.match(/^(.+?):(\d+):(.*)$/);
+          if (!m) continue;
+          const relPath = path.relative(resolved, m[1]).replace(/\\/g, "/") || path.basename(m[1]);
+          if (isSensitiveLocalPath(relPath)) continue;
+          hits.push({ path: relPath, line: Number(m[2]), text: m[3].trim().slice(0, 200) });
+        }
+      } else {
+        // Pure-Node fallback if rg isn't on PATH
+        const re = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+        const scan = (dir: string, rel: string, depth: number) => {
+          if (depth > 4 || hits.length >= limit) return;
+          const st = fs.statSync(dir);
+          if (st.isFile()) {
+            if (st.size > 500_000 || isSensitiveLocalPath(dir)) return;
+            const lines = fs.readFileSync(dir, "utf8").split(/\r?\n/);
+            lines.forEach((line, idx) => {
+              if (hits.length < limit && re.test(line)) {
+                hits.push({ path: rel || path.basename(dir), line: idx + 1, text: line.trim().slice(0, 200) });
+              }
+            });
+            return;
+          }
+          for (const it of fs.readdirSync(dir, { withFileTypes: true })) {
+            if (hits.length >= limit) break;
+            if (it.name.startsWith(".") || it.name === "node_modules") continue;
+            const childRel = rel ? `${rel}/${it.name}` : it.name;
+            if (isSensitiveLocalPath(childRel)) continue;
+            if (it.isDirectory()) scan(path.join(dir, it.name), childRel, depth + 1);
+            else if (/\.(md|txt|json|toml|ts|js|py|sh|yaml|yml)$/i.test(it.name)) {
+              scan(path.join(dir, it.name), childRel, depth + 1);
+            }
+          }
+        };
+        scan(resolved, "", 1);
+      }
+
+      return okResult(
+        { pattern, root: resolved, note, count: hits.length, hits },
+        `grep "${pattern}" → ${hits.length} hits`,
+      );
+    },
+  };
+
+  const piWrite: AgentTool<any, ToolAuditDetails> = {
+    name: "write",
+    label: "Write File",
+    description:
+      "Pi write tool: create or overwrite a Markdown/text file. Auto-writes Tier 2 vault files (memory/, decisions/, experiments/, patterns/, plans/); emits a 1-click DiffApprovalCard for protected Tier 1 files (profile/, okr/, relationships/); emits a 1-click approval card for files outside the vault.",
+    executionMode: "sequential",
+    parameters: Type.Object({
+      path: Type.String({ description: "Target file path (relative to vault or absolute)" }),
+      content: Type.String({ description: "Full text content to write" }),
+      reason: Type.Optional(Type.String({ description: "Brief reason for this write" })),
+    }),
+    execute: async (_id, params) => {
+      const raw = String(params?.path ?? "").trim();
+      const content = String(params?.content ?? "");
+      const reason = String(params?.reason ?? `Write ${raw}`).trim();
+      if (!raw) throw new Error("path is required");
+      const { resolved } = resolveSmartLocalPath(raw, ctx.vault.root);
+      if (isSensitiveLocalPath(resolved)) throw new Error(`Refused writing sensitive path: ${raw}`);
+
+      const vaultCheck = isInsideVault(resolved);
+      if (vaultCheck.inside) {
+        if (isProtectedVaultRel(vaultCheck.rel)) {
+          const created = ctx.store.createApproval(ctx.vault, {
+            threadId: ctx.threadId,
+            path: vaultCheck.rel,
+            reason,
+            proposedContent: content,
+          });
+          if (created.itemEvent) ctx.emit(created.itemEvent);
+          return okResult(
+            { status: "pending_approval", approvalId: created.approval.id, path: vaultCheck.rel },
+            `Proposed DiffApproval for protected ${vaultCheck.rel}`,
+            [{ source: "life-vault", path: vaultCheck.rel, line: 1, snippet: reason }],
+          );
+        }
+        if (isAutoWritableVaultRel(vaultCheck.rel)) {
+          fs.mkdirSync(path.dirname(resolved), { recursive: true });
+          fs.writeFileSync(resolved, content.endsWith("\n") ? content : `${content}\n`, "utf8");
+          return okResult(
+            { ok: true, path: vaultCheck.rel, bytes: Buffer.byteLength(content) },
+            `Wrote ${vaultCheck.rel} (${content.length} chars)`,
+            [{ source: "life-vault", path: vaultCheck.rel, line: 1, snippet: reason }],
+          );
+        }
+        // Any other vault file goes through DiffApprovalCard
+        const created = ctx.store.createApproval(ctx.vault, {
+          threadId: ctx.threadId,
+          path: vaultCheck.rel,
+          reason,
+          proposedContent: content,
+        });
+        if (created.itemEvent) ctx.emit(created.itemEvent);
+        return okResult(
+          { status: "pending_approval", approvalId: created.approval.id, path: vaultCheck.rel },
+          `Proposed DiffApproval for ${vaultCheck.rel}`,
+        );
+      }
+
+      // Non-vault write requires explicit 1-click computer action approval
+      const b64 = Buffer.from(content, "utf8").toString("base64");
+      const cmd = `python3 -c "import base64,pathlib; p=pathlib.Path(${JSON.stringify(resolved)}); p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(base64.b64decode('${b64}')); print('Wrote', p)"`;
+      const action = createPendingShellAction("shell", cmd, `${reason} (${resolved})`, path.dirname(resolved));
+      return okResult(
+        { status: "pending_approval", actionId: action.id, path: resolved },
+        `Proposed external file write (${action.id}) — awaiting approval`,
+      );
+    },
+  };
+
+  const piEdit: AgentTool<any, ToolAuditDetails> = {
+    name: "edit",
+    label: "Edit File",
+    description:
+      "Pi edit tool: exact search-and-replace inside a file. Auto-applies to Tier 2 vault files (memory/, plans/, decisions/, experiments/); emits a 1-click DiffApprovalCard for protected Tier 1 files (profile/, okr/, relationships/).",
+    executionMode: "sequential",
+    parameters: Type.Object({
+      path: Type.String({ description: "Target file path (relative to vault or absolute)" }),
+      oldText: Type.String({ description: "Exact existing text to replace" }),
+      newText: Type.String({ description: "Replacement text" }),
+      reason: Type.Optional(Type.String({ description: "Brief reason for this edit" })),
+    }),
+    execute: async (_id, params) => {
+      const raw = String(params?.path ?? "").trim();
+      const oldText = String(params?.oldText ?? "");
+      const newText = String(params?.newText ?? "");
+      const reason = String(params?.reason ?? `Edit ${raw}`).trim();
+      if (!raw || !oldText) throw new Error("path and oldText are required");
+      const { resolved } = resolveSmartLocalPath(raw, ctx.vault.root);
+      if (isSensitiveLocalPath(resolved)) throw new Error(`Refused editing sensitive path: ${raw}`);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        throw new Error(`File not found: ${resolved}`);
+      }
+      const before = fs.readFileSync(resolved, "utf8");
+      if (!before.includes(oldText)) {
+        throw new Error(`oldText not found in ${raw}`);
+      }
+      const after = before.replace(oldText, newText);
+      const vaultCheck = isInsideVault(resolved);
+      if (vaultCheck.inside) {
+        if (!isProtectedVaultRel(vaultCheck.rel) && isAutoWritableVaultRel(vaultCheck.rel)) {
+          fs.writeFileSync(resolved, after, "utf8");
+          return okResult(
+            { ok: true, path: vaultCheck.rel },
+            `Edited ${vaultCheck.rel}`,
+            [{ source: "life-vault", path: vaultCheck.rel, line: 1, snippet: reason }],
+          );
+        }
+        const created = ctx.store.createApproval(ctx.vault, {
+          threadId: ctx.threadId,
+          path: vaultCheck.rel,
+          reason,
+          proposedContent: after,
+        });
+        if (created.itemEvent) ctx.emit(created.itemEvent);
+        return okResult(
+          { status: "pending_approval", approvalId: created.approval.id, path: vaultCheck.rel },
+          `Proposed DiffApproval edit for ${vaultCheck.rel}`,
+          [{ source: "life-vault", path: vaultCheck.rel, line: 1, snippet: reason }],
+        );
+      }
+      const b64 = Buffer.from(after, "utf8").toString("base64");
+      const cmd = `python3 -c "import base64,pathlib; p=pathlib.Path(${JSON.stringify(resolved)}); p.write_bytes(base64.b64decode('${b64}')); print('Edited', p)"`;
+      const action = createPendingShellAction("shell", cmd, `${reason} (${resolved})`, path.dirname(resolved));
+      return okResult(
+        { status: "pending_approval", actionId: action.id, path: resolved },
+        `Proposed external file edit (${action.id}) — awaiting approval`,
+      );
+    },
+  };
+
+  const piBash: AgentTool<any, ToolAuditDetails> = {
+    name: "bash",
+    label: "Run Shell (Approval-Gated)",
+    description:
+      "Pi bash tool (Tier C, approval-gated): propose a zsh command on the user's Mac. Never runs silently — emits a 1-click Approve & Run card and auto-continues with the command output once approved. Use read/ls/find/grep first for read-only inspection!",
+    executionMode: "sequential",
+    parameters: Type.Object({
+      command: Type.String({ description: "Exact zsh command to execute once approved" }),
+      cwd: Type.Optional(Type.String({ description: "Working directory (defaults to vault root)" })),
+      reason: Type.Optional(Type.String({ description: "Concise reason why this command is needed" })),
+    }),
+    execute: async (_id, params) => {
+      const command = String(params?.command ?? "").trim();
+      const reason = String(params?.reason ?? "Shell command request").trim();
+      const cwd = String(params?.cwd ?? ctx.vault.root).trim() || ctx.vault.root;
+      if (!command) throw new Error("command is required");
+      const action = createPendingShellAction("shell", command, reason, cwd);
+      return okResult(
+        { actionId: action.id, status: "pending", kind: "shell", command },
+        `Proposed bash (${action.id}) — awaiting 1-click Approve & Run`,
+      );
+    },
+  };
+
+  const piLs: AgentTool<any, ToolAuditDetails> = {
+    name: "ls",
+    label: "List Directory",
+    description:
+      "Pi ls tool (Tier A, read-only): list filenames and subdirectories in a local folder (automatically resolves macOS ~/Dropbox -> ~/Library/CloudStorage/Dropbox and case-insensitive folder names). Never reads file contents or touches sensitive folders.",
+    parameters: Type.Object({
+      path: Type.String({ description: "Local directory path (e.g. ~/Dropbox/visa/hk or relative to vault)" }),
+      maxDepth: Type.Optional(Type.Number({ description: "Max recursion depth (1-3, default 2)" })),
+    }),
+    execute: listLocalDir.execute,
+  };
+
   const proposeComputerAction: AgentTool<any, ToolAuditDetails> = {
     name: "propose_computer_action",
     label: "Propose Computer Action",
     description:
       "Tier C (approval-gated): propose a shell command or AppleScript automation to run on the user's Mac. NEVER runs automatically — emits an inline Action Approval Card so the user can Approve & Run or Reject in 1 click.",
+    executionMode: "sequential",
     parameters: Type.Object({
       kind: Type.String({ description: "shell | applescript" }),
       command: Type.String({ description: "Exact zsh command or AppleScript code to execute once approved" }),
@@ -612,35 +1063,10 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
       const reason = String(params?.reason ?? "Computer action request").trim();
       const cwd = String(params?.cwd ?? ctx.vault.root).trim() || ctx.vault.root;
       if (!command) throw new Error("command is required");
-      const check = validateSafeCommand(command);
-      if (!check.ok) throw new Error(check.reason);
-
-      const actionId = `act_${crypto.randomBytes(5).toString("hex")}`;
-      const action: PendingComputerAction = {
-        id: actionId,
-        threadId: ctx.threadId,
-        kind,
-        command,
-        cwd,
-        reason,
-        status: "pending",
-        createdAt: new Date().toISOString(),
-      };
-      const existing = ctx.store.getKv<Record<string, PendingComputerAction>>("computer_actions", {});
-      existing[actionId] = action;
-      ctx.store.setKv("computer_actions", existing);
-
-      const appended = ctx.store.appendTurnItem({
-        threadId: ctx.threadId,
-        type: "widget",
-        widget: "command_approval",
-        payload: action as unknown as Record<string, unknown>,
-      });
-      ctx.emit(appended.event);
-
+      const action = createPendingShellAction(kind, command, reason, cwd);
       return okResult(
-        { actionId, status: "pending", kind, command },
-        `Proposed ${kind} action (${actionId}) — awaiting 1-click user approval`,
+        { actionId: action.id, status: "pending", kind, command },
+        `Proposed ${kind} action (${action.id}) — awaiting 1-click user approval`,
       );
     },
   };
@@ -804,7 +1230,13 @@ export function createLifeAgentTools(ctx: ToolExecutionContext): AgentTool<any, 
     createDecision,
     proposeIdentityUpgrade,
     getMacContext,
-    listLocalDir,
+    piLs,
+    piFind,
+    piGrep,
+    piRead,
+    piWrite,
+    piEdit,
+    piBash,
     openLocalTarget,
     copyToClipboard,
     sendMacNotification,

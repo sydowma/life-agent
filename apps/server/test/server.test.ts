@@ -523,4 +523,89 @@ describe("@life-agent/server integration", () => {
     expect(morning?.payload?.text).toContain("已连续延期 2 次");
     store.close();
   });
+
+  it("supports Pi 4+3 tools (ls, find, grep, read, edit, write, bash) with Tier 1 approval gating and secret blocking", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "life-agent-pi43-"));
+    tmpDirs.push(root);
+    fs.mkdirSync(path.join(root, "profile"), { recursive: true });
+    fs.mkdirSync(path.join(root, "okr"), { recursive: true });
+    fs.mkdirSync(path.join(root, "plans"), { recursive: true });
+    fs.mkdirSync(path.join(root, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(root, "profile/values.md"), "# Values\n1. Compounding\n", "utf8");
+    fs.writeFileSync(path.join(root, "okr/current.md"), "## O1：HK Visa\n", "utf8");
+    fs.writeFileSync(path.join(root, "plans/hk.md"), "# HK Plan\n- [ ] timeline\n", "utf8");
+    fs.writeFileSync(path.join(root, "1Password Emergency Kit.pdf"), "secret", "utf8");
+
+    let turn = 0;
+    const piToolsProvider: ProviderAdapter = {
+      name: "pi43-coach",
+      async complete() {
+        turn += 1;
+        if (turn === 1) {
+          return {
+            text: "",
+            toolCalls: [
+              { id: "t1", name: "ls", arguments: { path: "." } },
+              { id: "t2", name: "find", arguments: { path: ".", pattern: "hk" } },
+              { id: "t3", name: "grep", arguments: { path: ".", pattern: "timeline" } },
+              { id: "t4", name: "read", arguments: { path: "plans/hk.md" } },
+              { id: "t5", name: "read", arguments: { path: "1Password Emergency Kit.pdf" } },
+              {
+                id: "t6",
+                name: "edit",
+                arguments: { path: "plans/hk.md", oldText: "- [ ] timeline", newText: "- [x] timeline" },
+              },
+              {
+                id: "t7",
+                name: "edit",
+                arguments: {
+                  path: "profile/values.md",
+                  oldText: "1. Compounding",
+                  newText: "1. Capital Compounding",
+                  reason: "sharpen value #1",
+                },
+              },
+            ],
+            provider: "pi43-coach",
+            model: "fast",
+          };
+        }
+        return { text: "已完成 Pi 4+3 工具验证。", toolCalls: [], provider: "pi43-coach", model: "fast" };
+      },
+    };
+
+    const vault = new VaultDriver(root);
+    const store = new RuntimeStore(path.join(root, ".state"));
+    const { app } = createLifeAgentRuntime({
+      vault,
+      store,
+      provider: piToolsProvider,
+      enableCalendar: false,
+      enableNotifications: false,
+      gitRepoDirs: [],
+    });
+
+    const res = await app.request("/v1/threads/thread_chat/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "测试 Pi 4+3 工具", speed: "fast" }),
+    });
+    expect(res.status).toBe(200);
+
+    // Tier 2 plans/hk.md edited directly
+    expect(fs.readFileSync(path.join(root, "plans/hk.md"), "utf8")).toContain("- [x] timeline");
+    // Tier 1 profile/values.md NOT mutated directly — emitted DiffApprovalCard instead
+    expect(fs.readFileSync(path.join(root, "profile/values.md"), "utf8")).toContain("1. Compounding");
+
+    const itemsRes = await app.request("/v1/threads/thread_chat/items");
+    const { items } = (await itemsRes.json()) as {
+      items: Array<{ type: string; tool?: string; summary?: string; path?: string }>;
+    };
+    expect(items.some((i) => i.type === "tool_event" && i.tool === "ls")).toBe(true);
+    expect(items.some((i) => i.type === "tool_event" && i.tool === "find")).toBe(true);
+    expect(items.some((i) => i.type === "tool_event" && i.tool === "grep")).toBe(true);
+    expect(items.some((i) => i.type === "tool_event" && i.tool === "read" && i.summary?.includes("Blocked"))).toBe(true);
+    expect(items.some((i) => i.type === "approval" && i.path === "profile/values.md")).toBe(true);
+    store.close();
+  });
 });

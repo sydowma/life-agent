@@ -370,7 +370,7 @@ export async function runPiAgentTurn(params: RunPiAgentParams): Promise<RunPiAge
   const agent = new Agent({
     streamFn,
     sessionId: params.sessionId,
-    toolExecution: "sequential",
+    toolExecution: "parallel",
     getApiKey: () => params.backend.apiKey,
     initialState: {
       systemPrompt: params.systemPrompt,
